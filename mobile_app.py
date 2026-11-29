@@ -332,7 +332,7 @@ def get_index_quote(smart_api, cfg, status_msg):
     }
 
 
-def get_option_contracts(scrip_df, fo_exch, fo_name, spot_price, step_size, num_strikes=35):
+def get_option_contracts(scrip_df, fo_exch, fo_name, spot_price, step_size, num_strikes=50):
     if scrip_df.empty or not fo_exch or not fo_name or spot_price is None:
         return None, []
 
@@ -439,7 +439,7 @@ def fetch_option_market_data(smart_api, contracts):
     return results
 
 
-def build_option_chain_df(spot_price, step_size, contracts, market_map, num_strikes=35):
+def build_option_chain_df(spot_price, step_size, contracts, market_map, num_strikes=50):
     cols = [
         "Call OI",
         "Call Chg OI",
@@ -545,7 +545,7 @@ def main():
     max_pain_val = "N/A"
     writing_val = "N/A"
     buildup_val = "N/A"
-    strikes_range = 35
+    strikes_range = 50
 
     if selected_cfg["has_oc"] and sel_q["ltp"] is not None and not scrip_df.empty:
         expiry_label, contracts = get_option_contracts(
