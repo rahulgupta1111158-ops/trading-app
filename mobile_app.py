@@ -601,4 +601,26 @@ def main():
         st.info("Option chain not applicable for this index.")
     elif sel_q["ltp"] is None:
         st.info("Spot LTP unavailable.")
-    
+    else:
+        st.dataframe(oc_df.fillna("N/A"), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    with st.expander("5. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
+        query_kw = st.text_input("Search symbol or name in OpenAPIScripMaster", value="GIFT")
+        if not scrip_df.empty and query_kw.strip():
+            found_df = search_scrip_tokens(scrip_df, query_kw)
+            if found_df.empty:
+                st.caption(f"No matching contract found for '{query_kw}' in OpenAPIScripMaster.")
+            else:
+                st.dataframe(found_df, use_container_width=True, hide_index=True)
+        elif scrip_df.empty:
+            st.caption("Scrip Master not loaded.")
+
+    if auto_refresh:
+        time.sleep(15)
+        st.rerun()
+
+
+if __name__ == "__main__":
+    main()
