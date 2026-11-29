@@ -332,7 +332,7 @@ def get_index_quote(smart_api, cfg, status_msg):
     }
 
 
-def get_option_contracts(scrip_df, fo_exch, fo_name, spot_price, step_size, num_strikes=15):
+def get_option_contracts(scrip_df, fo_exch, fo_name, spot_price, step_size, num_strikes=35):
     if scrip_df.empty or not fo_exch or not fo_name or spot_price is None:
         return None, []
 
@@ -404,7 +404,7 @@ def fetch_option_market_data(smart_api, contracts):
 
     for exch, tokens in by_exch.items():
         unique_tokens = list(dict.fromkeys(tokens))
-        batch_size = 25
+        batch_size = 50
         for i in range(0, len(unique_tokens), batch_size):
             batch = unique_tokens[i : i + batch_size]
             try:
@@ -434,12 +434,12 @@ def fetch_option_market_data(smart_api, contracts):
                         }
             except Exception:
                 pass
-            time.sleep(0.12)
+            time.sleep(0.15)
 
     return results
 
 
-def build_option_chain_df(spot_price, step_size, contracts, market_map, num_strikes=15):
+def build_option_chain_df(spot_price, step_size, contracts, market_map, num_strikes=35):
     cols = [
         "Call OI",
         "Call Chg OI",
@@ -545,6 +545,7 @@ def main():
     max_pain_val = "N/A"
     writing_val = "N/A"
     buildup_val = "N/A"
+    strikes_range = 35
 
     if selected_cfg["has_oc"] and sel_q["ltp"] is not None and not scrip_df.empty:
         expiry_label, contracts = get_option_contracts(
@@ -553,7 +554,7 @@ def main():
             selected_cfg["fo_name"],
             sel_q["ltp"],
             selected_cfg["step"],
-            num_strikes=15,
+            num_strikes=strikes_range,
         )
         market_map = fetch_option_market_data(smart_api, contracts)
         oc_df = build_option_chain_df(
@@ -561,7 +562,7 @@ def main():
             selected_cfg["step"],
             contracts,
             market_map,
-            num_strikes=15,
+            num_strikes=strikes_range,
         )
         if not oc_df.empty:
             total_call_oi = oc_df["Call OI"].sum(skipna=True)
@@ -600,26 +601,4 @@ def main():
         st.info("Option chain not applicable for this index.")
     elif sel_q["ltp"] is None:
         st.info("Spot LTP unavailable.")
-    else:
-        st.dataframe(oc_df.fillna("N/A"), use_container_width=True, hide_index=True)
-
-    st.divider()
-
-    with st.expander("5. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
-        query_kw = st.text_input("Search symbol or name in OpenAPIScripMaster", value="GIFT")
-        if not scrip_df.empty and query_kw.strip():
-            found_df = search_scrip_tokens(scrip_df, query_kw)
-            if found_df.empty:
-                st.caption(f"No matching contract found for '{query_kw}' in OpenAPIScripMaster.")
-            else:
-                st.dataframe(found_df, use_container_width=True, hide_index=True)
-        elif scrip_df.empty:
-            st.caption("Scrip Master not loaded.")
-
-    if auto_refresh:
-        time.sleep(15)
-        st.rerun()
-
-
-if __name__ == "__main__":
-    main()
+    
