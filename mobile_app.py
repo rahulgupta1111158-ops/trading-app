@@ -21,6 +21,20 @@ class GapOutlook:
     confidence_note: str
 
 
+@dataclass
+class PaperTradeState:
+    trade_id: str
+    index_name: str
+    side: str
+    entry: float
+    sl: float
+    trailing_sl: float
+    target1: float
+    target2: float
+    pnl_pts: float
+    status: str
+
+
 class GapAndGlobalRadarAgent:
     def analyze(
         self,
@@ -76,9 +90,9 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
     for idx, ag in enumerate(agents):
         angle = (idx / max(len(agents), 1)) * 2 * math.pi
         rx = 0.31
-        ry = 0.29
-        nx = 0.50 + rx * (0.90 if idx % 2 == 0 else 1.0) * math.cos(angle)
-        ny = 0.51 + ry * math.sin(angle)
+        ry = 0.28
+        nx = 0.50 + rx * (0.92 if idx % 2 == 0 else 1.0) * math.cos(angle)
+        ny = 0.52 + ry * math.sin(angle)
         is_sel = "true" if ag.key == selected_key else "false"
         nodes_js += (
             f'{{key:"{ag.key}", title:"{ag.title}", role:"{ag.role}", '
@@ -102,7 +116,7 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
       .wrap {{
         position: relative;
         width: 100%;
-        height: 410px;
+        height: 415px;
         border: 1px solid #1e293b;
         border-radius: 14px;
         overflow: hidden;
@@ -114,7 +128,7 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
         z-index: 2;
         font-size: 13px;
         color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.78);
+        background: rgba(15, 23, 42, 0.82);
         padding: 6px 10px;
         border-radius: 8px;
         border: 1px solid rgba(148, 163, 184, 0.25);
@@ -218,7 +232,7 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
     </body>
     </html>
     """
-    components.html(html_code, height=425)
+    components.html(html_code, height=430)
 
 
 def main():
@@ -247,6 +261,7 @@ def main():
             border: 1px solid #991b1b;
             border-radius: 14px;
             padding: 15px;
+            margin-bottom: 12px;
           }
           .idx-card {
             background: #0d1322;
@@ -255,36 +270,40 @@ def main():
             padding: 14px;
             margin-bottom: 10px;
           }
-          .idx-title { font-size: 14px; color: #94a3b8; font-weight: 600; }
-          .idx-val { font-size: 21px; color: #f8fafc; font-weight: 800; margin-top: 2px; }
-          .idx-sub { font-size: 13px; margin-top: 4px; }
+          .idx-title { font-size: 15px; color: #94a3b8; font-weight: 700; }
+          .idx-val { font-size: 22px; color: #f8fafc; font-weight: 800; margin-top: 3px; }
+          .idx-sub { font-size: 14px; margin-top: 4px; }
+          div.stButton > button {
+            font-size: 15px !important;
+            font-weight: 700 !important;
+            padding: 10px 14px !important;
+            white-space: nowrap !important;
+          }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    # 1. टॉप कमांड हेडर + KILL बटन
-    top_l, top_r = st.columns([3, 1])
-    with top_l:
-        st.markdown("## 🧠 My AI Trading Brain")
-        st.caption("8 Specialized Agents • Paper Trading • All Indian Indices & Gap Radar")
-    with top_r:
-        btn_label = "🛑 KILL / EMERGENCY STOP" if not st.session_state.kill_switch else "✅ RESUME SYSTEM"
-        if st.button(btn_label, use_container_width=True):
-            st.session_state.kill_switch = not st.session_state.kill_switch
-            st.rerun()
+    # 1. हेडर और पूरा दिखाई देने वाला KILL बटन
+    st.markdown("## 🧠 My AI Trading Brain")
+    st.caption("8 Specialized Agents • Paper Trading • All Indian Indices & Gap Radar")
+
+    btn_label = "🛑 KILL / EMERGENCY STOP" if not st.session_state.kill_switch else "✅ RESUME SYSTEM"
+    if st.button(btn_label, use_container_width=True):
+        st.session_state.kill_switch = not st.session_state.kill_switch
+        st.rerun()
 
     if st.session_state.kill_switch:
         st.error("EMERGENCY STOP ACTIVE: सभी नए पेपर-ट्रेड और ऑटो सिग्नल रोके गए हैं।")
 
     # 2. सभी Indian Indices और Global/Gap डेटा
     indices_feed: Dict[str, Dict] = {
-        "Nifty": {"ltp": 25607.20, "chg_pct": -1.07, "prev_close": 25884.50},
-        "Bank Nifty": {"ltp": 63040.90, "chg_pct": -0.78, "prev_close": 63535.30},
-        "Sensex": {"ltp": 83339.26, "chg_pct": -1.17, "prev_close": 84326.59},
-        "FinNifty": {"ltp": 28337.15, "chg_pct": -1.33, "prev_close": 28718.90},
-        "Midcap Nifty": {"ltp": 14360.25, "chg_pct": 0.14, "prev_close": 14340.60},
-        "Bankex": {"ltp": 71023.49, "chg_pct": -0.85, "prev_close": 71634.68},
+        "Nifty": {"ltp": 25607.20, "chg_pct": -1.07, "prev_close": 25884.50, "pcr": 0.71, "max_pain": 25700},
+        "Bank Nifty": {"ltp": 63040.90, "chg_pct": -0.78, "prev_close": 63535.30, "pcr": 0.84, "max_pain": 63200},
+        "Sensex": {"ltp": 83339.26, "chg_pct": -1.17, "prev_close": 84326.59, "pcr": 0.78, "max_pain": 83500},
+        "FinNifty": {"ltp": 28337.15, "chg_pct": -1.33, "prev_close": 28718.90, "pcr": 0.75, "max_pain": 28400},
+        "Midcap Nifty": {"ltp": 14360.25, "chg_pct": 0.14, "prev_close": 14340.60, "pcr": 0.92, "max_pain": 14350},
+        "Bankex": {"ltp": 71023.49, "chg_pct": -0.85, "prev_close": 71634.68, "pcr": 0.80, "max_pain": 71200},
     }
     global_feed: Dict[str, Optional[float]] = {
         "gift_nifty": None,
@@ -302,7 +321,7 @@ def main():
         AgentNode("session", "SessionGuard", "Market Hours & Filter", "ACTIVE", "#38bdf8", "09:15–15:30 IST सत्र और बाज़ार समय की जाँच।"),
         AgentNode("chart", "ChartPulse", "Trend, Candles & Patterns", "ALERT", "#22c55e", f"{selected_idx}: 1D/15m/5m रुझान, कैंडल और चार्ट पैटर्न।"),
         AgentNode("oc", "OptionChain", "Call/Put OI & Chg OI", "ACTIVE", "#a855f7", "स्ट्राइक-वाइज़ OI और बदलाव से ऑप्शन चेन झुकाव।"),
-        AgentNode("pcr", "PcrMaxPain", "PCR (0.71) & Max Pain", "CAUTION", "#f59e0b", "PCR और Max Pain के मुकाबले कीमत की स्थिति।"),
+        AgentNode("pcr", "PcrMaxPain", f"PCR ({cur_info['pcr']}) & Max Pain ({cur_info['max_pain']})", "CAUTION", "#f59e0b", "PCR और Max Pain के मुकाबले कीमत की स्थिति।"),
         AgentNode("sr", "SupportResist", "S1/S2 & R1/R2 Zones", "ACTIVE", "#06b6d4", "प्रमुख सपोर्ट और रेजिस्टेंस ज़ोन की निगरानी।"),
         AgentNode("breakout", "BreakoutWatch", "Breakout / Breakdown", "IDLE", "#60a5fa", "अहम स्तरों के ऊपर/नीचे कन्फर्म ब्रेकआउट/ब्रेकडाउन।"),
         AgentNode("trap", "TrapHunter", "Fake-Move & Trap Filter", "ACTIVE", "#f43f5e", "कम वॉल्यूम या उलटने वाले फेक-ब्रेकआउट से बचाव।"),
@@ -312,18 +331,18 @@ def main():
     selected_title = st.selectbox("Inspect Agent Detail:", [a.title for a in agents], index=1)
     selected_agent = next(a for a in agents if a.title == selected_title)
 
-    left_col, right_col = st.columns([1.55, 1])
+    left_col, right_col = st.columns([1.45, 1])
 
     with left_col:
         render_agent_constellation_canvas(agents, selected_agent.key)
         st.markdown(
             f"""
             <div class="panel-card">
-                <div style="font-size:17px;font-weight:700;color:{selected_agent.color};">
-                    {selected_agent.title} — <span style="color:#f1f5f9;">{selected_agent.role}</span>
+                <div style="font-size:18px;font-weight:700;color:{selected_agent.color};">
+                    {selected_agent.title} — <span style="color:#f8fafc;">{selected_agent.role}</span>
                 </div>
-                <div style="font-size:14px;color:#cbd5e1;margin-top:6px;">Status: <b>{selected_agent.status}</b></div>
-                <div style="font-size:15px;color:#f8fafc;margin-top:8px;line-height:1.5;">{selected_agent.detail}</div>
+                <div style="font-size:15px;color:#cbd5e1;margin-top:6px;">Status: <b>{selected_agent.status}</b></div>
+                <div style="font-size:15px;color:#f8fafc;margin-top:8px;line-height:1.55;">{selected_agent.detail}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -333,11 +352,11 @@ def main():
         st.markdown(
             f"""
             <div class="panel-card">
-                <div style="font-size:13px;color:#94a3b8;letter-spacing:0.6px;">PAPER ACCOUNT (VIRTUAL)</div>
-                <div style="font-size:30px;font-weight:800;color:#22c55e;margin-top:4px;">
+                <div style="font-size:14px;color:#94a3b8;letter-spacing:0.6px;font-weight:700;">PAPER ACCOUNT (VIRTUAL)</div>
+                <div style="font-size:32px;font-weight:800;color:#22c55e;margin-top:4px;">
                     ₹{st.session_state.paper_balance + st.session_state.paper_pnl:,.2f}
                 </div>
-                <div style="font-size:14px;color:#e2e8f0;margin-top:6px;">
+                <div style="font-size:15px;color:#e2e8f0;margin-top:6px;">
                     Live P&L: <b>{st.session_state.paper_pnl:+.2f} pts</b> • Mode: <b>Paper Only</b>
                 </div>
             </div>
@@ -348,10 +367,38 @@ def main():
         st.markdown(
             f"""
             <div class="panel-card">
-                <div style="font-size:16px;font-weight:700;margin-bottom:6px;">{selected_idx} Snapshot</div>
-                <div style="font-size:14px;color:#e2e8f0;line-height:1.7;">
+                <div style="font-size:17px;font-weight:700;margin-bottom:6px;">{selected_idx} Snapshot</div>
+                <div style="font-size:15px;color:#e2e8f0;line-height:1.75;">
                     <b>LTP:</b> {cur_info['ltp']:,.2f} &nbsp;|&nbsp; <b>Chg:</b> {cur_info['chg_pct']:+.2f}%<br>
-                    <b>Prev Close:</b> {cur_info['prev_close']:,.2f}
+                    <b>Prev Close:</b> {cur_info['prev_close']:,.2f}<br>
+                    <b>PCR:</b> {cur_info['pcr']} &nbsp;|&nbsp; <b>Max Pain:</b> {cur_info['max_pain']}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # वर्चुअल पेपर-ट्रेड स्थिति कार्ड
+        sample_trade = PaperTradeState(
+            trade_id="PT-READY",
+            index_name=selected_idx,
+            side="STANDBY / WAITING SIGNAL",
+            entry=cur_info["ltp"],
+            sl=round(cur_info["ltp"] - 25.0, 2),
+            trailing_sl=round(cur_info["ltp"] - 25.0, 2),
+            target1=round(cur_info["ltp"] + 35.0, 2),
+            target2=round(cur_info["ltp"] + 70.0, 2),
+            pnl_pts=0.0,
+            status="PAUSED BY KILL SWITCH" if st.session_state.kill_switch else "MONITORING LIVE SETUP",
+        )
+        st.markdown(
+            f"""
+            <div class="panel-card">
+                <div style="font-size:16px;font-weight:700;color:#38bdf8;">📄 Paper Trade Engine ({sample_trade.status})</div>
+                <div style="font-size:14px;color:#e2e8f0;margin-top:6px;line-height:1.7;">
+                    <b>Setup:</b> {sample_trade.side}<br>
+                    <b>Ref Entry:</b> {sample_trade.entry:,.2f} &nbsp;|&nbsp; <b>SL:</b> {sample_trade.sl:,.2f}<br>
+                    <b>Trailing SL:</b> {sample_trade.trailing_sl:,.2f} &nbsp;|&nbsp; <b>T1 / T2:</b> {sample_trade.target1:,.2f} / {sample_trade.target2:,.2f}
                 </div>
             </div>
             """,
@@ -361,7 +408,7 @@ def main():
         st.markdown(
             """
             <div class="kill-box">
-                <div style="font-size:15px;font-weight:700;color:#fca5a5;">Risk Guard & Discipline</div>
+                <div style="font-size:16px;font-weight:700;color:#fca5a5;">Risk Guard & Discipline</div>
                 <div style="font-size:14px;color:#fecaca;margin-top:6px;line-height:1.55;">
                     बिना स्पष्ट नियम और ट्रैप जाँच के ट्रेड नहीं। हर पेपर-ट्रेड में SL, Trailing SL और Target लागू रहेगा।
                 </div>
@@ -400,10 +447,10 @@ def main():
     st.markdown(
         f"""
         <div class="idx-card" style="border-left:5px solid #38bdf8;margin-top:6px;">
-            <div style="font-size:16px;font-weight:700;color:#f8fafc;">
+            <div style="font-size:17px;font-weight:700;color:#f8fafc;">
                 🌐 Global & Gap Radar — {gap_out.status}
             </div>
-            <div style="font-size:14px;color:#e2e8f0;margin-top:6px;line-height:1.6;">
+            <div style="font-size:15px;color:#e2e8f0;margin-top:6px;line-height:1.6;">
                 <b>GIFT Nifty:</b> N/A &nbsp;|&nbsp; <b>Dow Jones:</b> N/A &nbsp;|&nbsp; <b>India VIX:</b> {global_feed['india_vix']:.2f}<br>
                 <b>Assessment:</b> {gap_out.confidence_note}
             </div>
@@ -415,4 +462,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-        
