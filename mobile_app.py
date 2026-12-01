@@ -1,526 +1,625 @@
-from dataclasses import dataclass
-from datetime import datetime, timedelta, time
+import datetime
 import math
-import os
-from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
+import time
+import numpy as np
+import pandas as pd
+import pyotp
+import requests
 import streamlit as st
-import streamlit.components.v1 as components
+from SmartApi import SmartConnect
 
-try:
-    from SmartApi import SmartConnect
-    import pyotp
-    SMARTAPI_AVAILABLE = True
-except Exception:
-    SmartConnect = None
-    pyotp = None
-    SMARTAPI_AVAILABLE = False
+st.set_page_config(
+    page_title="My AI Trading Brain",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-IST = ZoneInfo("Asia/Kolkata")
+SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+
+INDEX_CONFIG = [
+    {
+        "name": "Nifty",
+        "exch": "NSE",
+        "fo_exch": "NFO",
+        "symbol": "Nifty 50",
+        "fo_name": "NIFTY",
+        "token": "99926000",
+        "step": 50,
+        "has_oc": True,
+    },
+    {
+        "name": "Bank Nifty",
+        "exch": "NSE",
+        "fo_exch": "NFO",
+        "symbol": "Nifty Bank",
+        "fo_name": "BANKNIFTY",
+        "token": "99926009",
+        "step": 100,
+        "has_oc": True,
+    },
+    {
+        "name": "Sensex",
+        "exch": "BSE",
+        "fo_exch": "BFO",
+        "symbol": "SENSEX",
+        "fo_name": "SENSEX",
+        "token": "99919000",
+        "step": 100,
+        "has_oc": True,
+    },
+    {
+        "name": "FinNifty",
+        "exch": "NSE",
+        "fo_exch": "NFO",
+        "symbol": "Nifty Fin Service",
+        "fo_name": "FINNIFTY",
+        "token": "99926037",
+        "step": 50,
+        "has_oc": True,
+    },
+    {
+        "name": "Midcap Nifty",
+        "exch": "NSE",
+        "fo_exch": "NFO",
+        "symbol": "NIFTY MID SELECT",
+        "fo_name": "MIDCPNIFTY",
+        "token": "99926074",
+        "step": 25,
+        "has_oc": True,
+    },
+    {
+        "name": "Bankex",
+        "exch": "BSE",
+        "fo_exch": "BFO",
+        "symbol": "BANKEX",
+        "fo_name": "BANKEX",
+        "token": "99919012",
+        "step": 100,
+        "has_oc": False,
+    },
+    {
+        "name": "GIFT Nifty",
+        "exch": "NSE",
+        "fo_exch": None,
+        "symbol": "GIFT NIFTY",
+        "fo_name": None,
+        "token": None,
+        "step": 50,
+        "has_oc": False,
+    },
+    {
+        "name": "Dow Jones",
+        "exch": "US",
+        "fo_exch": None,
+        "symbol": "DOW JONES",
+        "fo_name": None,
+        "token": None,
+        "step": 100,
+        "has_oc": False,
+    },
+    {
+        "name": "India VIX",
+        "exch": "NSE",
+        "fo_exch": None,
+        "symbol": "India VIX",
+        "fo_name": None,
+        "token": "99926017",
+        "step": 1,
+        "has_oc": False,
+    },
+]
 
 
-@dataclass
-class AgentNode:
-    key: str
-    title: str
-    role: str
-    status: str
-    color: str
-    detail: str
+@st.cache_resource(ttl=300)
+def get_smartapi_client():
+    secrets = st.secrets
+    api_key = secrets.get("ANGEL_API_KEY")
+    client_code = secrets.get("ANGEL_CLIENT_CODE")
+    mpin = secrets.get("ANGEL_MPIN")
+    totp_secret = secrets.get("ANGEL_TOTP_SECRET")
 
+    if not all([api_key, client_code, mpin, totp_secret]):
+        return None, "Missing Secrets"
 
-def _get_secret(name: str) -> Optional[str]:
     try:
-        if name in st.secrets and st.secrets[name]:
-            return str(st.secrets[name]).strip()
+        smart_api = SmartConnect(api_key=api_key)
+        totp = pyotp.TOTP(totp_secret).now()
+        session = smart_api.generateSession(client_code, mpin, totp)
+        if session and session.get("status"):
+            return smart_api, "Connected"
+        return None, session.get("message", "Login Failed") if session else "Login Failed"
+    except Exception as e:
+        return None, f"Error: {e}"
+
+
+@st.cache_data(ttl=3600)
+def load_scrip_master():
+    try:
+        resp = requests.get(SCRIP_MASTER_URL, timeout=20)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and data:
+                return pd.DataFrame(data)
     except Exception:
         pass
-    val = os.getenv(name)
-    return val.strip() if val else None
+    return pd.DataFrame()
 
 
-@st.cache_resource(show_spinner=False)
-def init_smartapi_client() -> tuple[Optional[Any], str]:
-    """
-    st.secrets या Environment Variables से SmartAPI सेशन बनाता है।
-    कोई पासवर्ड/सीक्रेट कोड में नहीं लिखा जाता।
-    """
-    if not SMARTAPI_AVAILABLE:
-        return None, "SmartApi / pyotp package not installed"
+def search_scrip_tokens(scrip_df, keyword):
+    if scrip_df.empty or not keyword:
+        return pd.DataFrame()
+    kw = str(keyword).strip().upper()
+    cols = [c for c in ["symbol", "name", "exch_seg", "token", "instrumenttype"] if c in scrip_df.columns]
+    if not cols:
+        return pd.DataFrame()
+    mask = pd.Series(False, index=scrip_df.index)
+    for col in ["symbol", "name"]:
+        if col in scrip_df.columns:
+            mask = mask | scrip_df[col].astype(str).str.upper().str.contains(kw, na=False)
+    return scrip_df.loc[mask, cols].head(25)
 
-    api_key = _get_secret("SMARTAPI_KEY")
-    client_id = _get_secret("SMARTAPI_CLIENT_ID")
-    password = _get_secret("SMARTAPI_PASSWORD")
-    totp_secret = _get_secret("SMARTAPI_TOTP")
 
-    if not all([api_key, client_id, password, totp_secret]):
-        return None, "Missing secrets (SMARTAPI_KEY, SMARTAPI_CLIENT_ID, SMARTAPI_PASSWORD, SMARTAPI_TOTP)"
-
+def safe_float(val):
     try:
-        totp_code = pyotp.TOTP(totp_secret).now()
-        client = SmartConnect(api_key=api_key)
-        session = client.generateSession(client_id, password, totp_code)
-        if not session or not session.get("status"):
-            msg = session.get("message") if isinstance(session, dict) else "Session failed"
-            return None, f"SmartAPI login failed: {msg}"
-        return client, "Connected"
-    except Exception as exc:
-        return None, f"SmartAPI error: {exc}"
-
-
-def _extract_ltp_payload(resp: Optional[Dict[str, Any]]) -> Dict[str, Optional[float]]:
-    if not resp or not resp.get("status") or not isinstance(resp.get("data"), dict):
-        return {"ltp": None, "open": None, "high": None, "low": None, "close": None}
-    d = resp["data"]
-    return {
-        "ltp": float(d["ltp"]) if d.get("ltp") is not None else None,
-        "open": float(d["open"]) if d.get("open") is not None else None,
-        "high": float(d["high"]) if d.get("high") is not None else None,
-        "low": float(d["low"]) if d.get("low") is not None else None,
-        "close": float(d["close"]) if d.get("close") is not None else None,
-    }
-
-
-def _fetch_candles(
-    client: Any,
-    exchange: str,
-    symbol_token: str,
-    interval: str = "FIVE_MINUTE",
-    lookback_days: int = 3,
-) -> List[Dict[str, Any]]:
-    if not client or not symbol_token:
-        return []
-    now_ist = datetime.now(IST)
-    from_dt = (now_ist - timedelta(days=lookback_days)).strftime("%Y-%m-%d %H:%M")
-    to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
-    try:
-        resp = client.getCandleData(
-            {
-                "exchange": exchange,
-                "symboltoken": str(symbol_token),
-                "interval": interval,
-                "fromdate": from_dt,
-                "todate": to_dt,
-            }
-        )
-        if not resp or not resp.get("status") or not isinstance(resp.get("data"), list):
-            return []
-        candles: List[Dict[str, Any]] = []
-        for row in resp["data"]:
-            if isinstance(row, (list, tuple)) and len(row) >= 6:
-                candles.append(
-                    {
-                        "timestamp": row[0],
-                        "open": float(row[1]),
-                        "high": float(row[2]),
-                        "low": float(row[3]),
-                        "close": float(row[4]),
-                        "volume": float(row[5]),
-                    }
-                )
-        return candles
+        if val is None or val == "":
+            return None
+        num = float(val)
+        return None if math.isnan(num) or math.isinf(num) else num
     except Exception:
-        return []
+        return None
 
 
-def fetch_real_smartapi_snapshot(client: Optional[Any]) -> Dict[str, Any]:
-    """
-    असली SmartAPI से इंडेक्स और कैंडल डेटा लाता है।
-    यदि टोकन/सेशन उपलब्ध नहीं है तो None/Awaiting Feed लौटाता है (कोई सैंपल नंबर नहीं)।
-    """
-    # अपनी ज़रूरत के अनुसार Exchange और Symbol Tokens st.secrets या यहाँ सेट कर सकते हैं
-    default_tokens = {
-        "Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_NIFTY") or "99926000"},
-        "Bank Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_BANKNIFTY") or "99926009"},
-        "Sensex": {"exchange": "BSE", "token": _get_secret("TOKEN_SENSEX") or "99919000"},
-        "FinNifty": {"exchange": "NSE", "token": _get_secret("TOKEN_FINNIFTY") or "99926037"},
-        "Midcap Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_MIDCPNIFTY") or "99926074"},
-        "Bankex": {"exchange": "BSE", "token": _get_secret("TOKEN_BANKEX") or ""},
+def parse_expiry_date(exp_str):
+    if not exp_str:
+        return None
+    s = str(exp_str).strip()
+    for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d", "%d-%b-%Y"):
+        try:
+            return datetime.datetime.strptime(s.upper(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+@st.cache_data(ttl=120)
+def get_prev_day_ohlc_cached(_status_key, exch, token):
+    smart_api, _ = get_smartapi_client()
+    if not smart_api or not token:
+        return None, None
+    try:
+        now = datetime.datetime.now()
+        to_dt = now.strftime("%Y-%m-%d %H:%M")
+        from_dt = (now - datetime.timedelta(days=12)).strftime("%Y-%m-%d %H:%M")
+        params = {
+            "exchange": exch,
+            "symboltoken": str(token),
+            "interval": "ONE_DAY",
+            "fromdate": from_dt,
+            "todate": to_dt,
+        }
+        resp = smart_api.getCandleData(params)
+        candles = resp.get("data") if isinstance(resp, dict) else None
+        if candles:
+            today_str = now.strftime("%Y-%m-%d")
+            last_candle = candles[-1]
+            if len(candles) >= 2 and str(last_candle[0]).startswith(today_str):
+                prev_candle = candles[-2]
+            else:
+                prev_candle = last_candle
+            return safe_float(prev_candle[2]), safe_float(prev_candle[3])
+    except Exception:
+        pass
+    return None, None
+
+
+def classify_buildup(price_chg_pct, oi_chg_val, oi_chg_pct):
+    if price_chg_pct is None and oi_chg_val is None:
+        return "N/A"
+    p_move = price_chg_pct if price_chg_pct is not None else 0.0
+    o_chg = oi_chg_val if oi_chg_val is not None else 0.0
+    o_pct = oi_chg_pct if oi_chg_pct is not None else 0.0
+
+    if abs(p_move) < 0.01 and abs(o_chg) < 1 and abs(o_pct) < 0.01:
+        return "Flat / Neutral"
+    if p_move > 0 and (o_chg > 0 or o_pct > 0):
+        return "Long Buildup"
+    if p_move < 0 and (o_chg > 0 or o_pct > 0):
+        return "Short Buildup"
+    if p_move > 0 and (o_chg < 0 or o_pct < 0):
+        return "Short Covering"
+    if p_move < 0 and (o_chg < 0 or o_pct < 0):
+        return "Long Unwinding"
+    if abs(p_move) >= 0.01 and abs(o_chg) < 1:
+        return "Price Move (Flat OI)"
+    return "Neutral / Mixed"
+
+
+def classify_writing(call_oi_chg, put_oi_chg):
+    if call_oi_chg is None and put_oi_chg is None:
+        return "N/A"
+    c_chg = call_oi_chg if call_oi_chg is not None else 0.0
+    p_chg = put_oi_chg if put_oi_chg is not None else 0.0
+    if abs(c_chg) < 1 and abs(p_chg) < 1:
+        return "Flat / No Fresh Writing"
+    if c_chg <= 0 and p_chg <= 0:
+        return "Unwinding / Neutral"
+    if p_chg > c_chg and p_chg > 0:
+        return "Put Writing"
+    if c_chg > p_chg and c_chg > 0:
+        return "Call Writing"
+    return "Balanced / Mixed"
+
+
+def calculate_max_pain(chain_df):
+    if chain_df.empty:
+        return "N/A"
+    strikes = chain_df["Strike"].tolist()
+    call_oi = pd.to_numeric(chain_df["Call OI"], errors="coerce").fillna(0).tolist()
+    put_oi = pd.to_numeric(chain_df["Put OI"], errors="coerce").fillna(0).tolist()
+
+    if sum(call_oi) == 0 and sum(put_oi) == 0:
+        return "N/A"
+
+    min_pain = None
+    best_strike = None
+
+    for expiry_strike in strikes:
+        total_pain = 0.0
+        for s, c_oi, p_oi in zip(strikes, call_oi, put_oi):
+            if expiry_strike > s:
+                total_pain += (expiry_strike - s) * c_oi
+            if expiry_strike < s:
+                total_pain += (s - expiry_strike) * p_oi
+        if min_pain is None or total_pain < min_pain:
+            min_pain = total_pain
+            best_strike = expiry_strike
+
+    return best_strike if best_strike is not None else "N/A"
+
+
+def get_index_quote(smart_api, cfg, status_msg):
+    ltp = None
+    open_p = None
+    day_high = None
+    day_low = None
+    prev_close = None
+
+    if smart_api and cfg["token"]:
+        try:
+            quote = smart_api.ltpData(cfg["exch"], cfg["symbol"], str(cfg["token"]))
+            if isinstance(quote, dict) and quote.get("status") and quote.get("data"):
+                d = quote["data"]
+                ltp = safe_float(d.get("ltp"))
+                open_p = safe_float(d.get("open"))
+                day_high = safe_float(d.get("high"))
+                day_low = safe_float(d.get("low"))
+                prev_close = safe_float(d.get("close"))
+        except Exception:
+            pass
+
+    prev_high, prev_low = get_prev_day_ohlc_cached(status_msg, cfg["exch"], cfg["token"])
+
+    chg_pct = None
+    if ltp is not None and prev_close not in (None, 0):
+        chg_pct = round(((ltp - prev_close) / prev_close) * 100, 2)
+
+    s1_str, s2_str, r1_str, r2_str = "N/A", "N/A", "N/A", "N/A"
+    ref_h = day_high if day_high is not None else prev_high
+    ref_l = day_low if day_low is not None else prev_low
+    ref_c = prev_close if prev_close is not None else ltp
+    if None not in (ref_h, ref_l, ref_c):
+        pivot = (ref_h + ref_l + ref_c) / 3.0
+        rng = ref_h - ref_l
+        s1_str = f"{round((2 * pivot) - ref_h, 2)}"
+        r1_str = f"{round((2 * pivot) - ref_l, 2)}"
+        s2_str = f"{round(pivot - rng, 2)}"
+        r2_str = f"{round(pivot + rng, 2)}"
+
+    return {
+        "name": cfg["name"],
+        "ltp": ltp,
+        "chg_pct": chg_pct,
+        "open": open_p,
+        "prev_close": prev_close,
+        "day_high": day_high,
+        "day_low": day_low,
+        "prev_high": prev_high,
+        "prev_low": prev_low,
+        "s1": s1_str,
+        "s2": s2_str,
+        "r1": r1_str,
+        "r2": r2_str,
     }
 
-    indices_out: Dict[str, Dict[str, Any]] = {}
-    candles_by_index: Dict[str, List[Dict[str, Any]]] = {}
 
-    for idx_name, cfg in default_tokens.items():
-        exch = cfg["exchange"]
-        tok = cfg["token"]
-        ltp = open_p = high_p = low_p = prev_close = chg_pct = None
+def get_option_contracts(scrip_df, fo_exch, fo_name, spot_price, step_size, num_strikes=35):
+    if scrip_df.empty or not fo_exch or not fo_name or spot_price is None:
+        return None, []
 
-        if client and tok:
+    needed_cols = {"exch_seg", "name", "symbol", "token", "expiry", "strike"}
+    if not needed_cols.issubset(set(scrip_df.columns)):
+        return None, []
+
+    sub = scrip_df[
+        (scrip_df["exch_seg"] == fo_exch) & (scrip_df["name"] == fo_name)
+    ].copy()
+    if sub.empty:
+        return None, []
+
+    today = datetime.date.today()
+    sub["_exp_date"] = sub["expiry"].apply(parse_expiry_date)
+    sub = sub[sub["_exp_date"].notna() & (sub["_exp_date"] >= today)]
+    if sub.empty:
+        return None, []
+
+    nearest_exp = min(sub["_exp_date"].unique())
+    exp_df = sub[sub["_exp_date"] == nearest_exp].copy()
+
+    exp_df["_strike_raw"] = pd.to_numeric(exp_df["strike"], errors="coerce")
+    atm = round(spot_price / step_size) * step_size
+    target_strikes = {atm + (i * step_size) for i in range(-num_strikes, num_strikes + 1)}
+
+    def match_strike(raw_s):
+        if pd.isna(raw_s):
+            return None
+        if raw_s in target_strikes:
+            return int(raw_s)
+        if (raw_s / 100.0) in target_strikes:
+            return int(raw_s / 100.0)
+        return None
+
+    exp_df["_strike_norm"] = exp_df["_strike_raw"].apply(match_strike)
+    exp_df = exp_df[exp_df["_strike_norm"].notna()]
+
+    contracts = []
+    for _, r in exp_df.iterrows():
+        sym = str(r["symbol"]).upper()
+        opt_type = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else None)
+        if opt_type:
+            contracts.append(
+                {
+                    "strike": int(r["_strike_norm"]),
+                    "type": opt_type,
+                    "symbol": str(r["symbol"]),
+                    "token": str(r["token"]),
+                    "exch": fo_exch,
+                }
+            )
+
+    return nearest_exp.strftime("%d-%b-%Y"), contracts
+
+
+def fetch_option_market_data(smart_api, contracts):
+    results = {}
+    if not smart_api or not contracts:
+        return results
+
+    if "session_oi_baseline" not in st.session_state:
+        st.session_state["session_oi_baseline"] = {}
+    baseline_map = st.session_state["session_oi_baseline"]
+
+    by_exch = {}
+    for c in contracts:
+        by_exch.setdefault(c["exch"], []).append(c["token"])
+
+    for exch, tokens in by_exch.items():
+        unique_tokens = list(dict.fromkeys(tokens))
+        batch_size = 50
+        for i in range(0, len(unique_tokens), batch_size):
+            batch = unique_tokens[i : i + batch_size]
             try:
-                resp = client.ltpData(exch, idx_name, str(tok))
-                parsed = _extract_ltp_payload(resp)
-                ltp = parsed["ltp"]
-                open_p = parsed["open"]
-                high_p = parsed["high"]
-                low_p = parsed["low"]
-                prev_close = parsed["close"]
-                if ltp is not None and prev_close and prev_close > 0:
-                    chg_pct = round(((ltp - prev_close) / prev_close) * 100, 2)
+                resp = smart_api.getMarketData("FULL", {exch: batch})
+                fetched = resp.get("data", {}).get("fetched", []) if isinstance(resp, dict) else []
+                for item in fetched:
+                    tok = str(item.get("symbolToken", ""))
+                    if tok:
+                        ltp_v = safe_float(item.get("ltp"))
+                        oi_v = safe_float(item.get("opnInterest"))
+                        prev_oi_v = safe_float(item.get("prevOpenInterest"))
+                        vol_v = safe_float(item.get("tradeVolume"))
+
+                        chg_oi_v = None
+                        if oi_v is not None and prev_oi_v is not None:
+                            chg_oi_v = oi_v - prev_oi_v
+                        elif oi_v is not None:
+                            if tok not in baseline_map:
+                                baseline_map[tok] = oi_v
+                            chg_oi_v = oi_v - baseline_map[tok]
+
+                        results[tok] = {
+                            "ltp": ltp_v,
+                            "oi": oi_v,
+                            "chg_oi": chg_oi_v,
+                            "vol": vol_v,
+                        }
             except Exception:
                 pass
+            time.sleep(0.15)
 
-            candles_by_index[idx_name] = _fetch_candles(client, exch, str(tok), "FIVE_MINUTE", 2)
-        else:
-            candles_by_index[idx_name] = []
-
-        indices_out[idx_name] = {
-            "ltp": ltp,
-            "open": open_p,
-            "high": high_p,
-            "low": low_p,
-            "prev_close": prev_close,
-            "chg_pct": chg_pct,
-            "pcr": None,
-            "max_pain": None,
-            "s1": None,
-            "s2": None,
-            "r1": None,
-            "r2": None,
-        }
-
-    return {
-        "connected": bool(client is not None),
-        "indices": indices_out,
-        "candles_by_index": candles_by_index,
-        "global": {
-            "gift_nifty": None,
-            "gift_prev_close": None,
-            "dow_jones": None,
-            "dow_chg_pct": None,
-            "india_vix": None,
-        },
-    }
+    return results
 
 
-def fmt_num(val: Optional[float], decimals: int = 2) -> str:
-    if val is None:
-        return "Awaiting Feed"
-    return f"{val:,.{decimals}f}"
+def build_option_chain_df(spot_price, step_size, contracts, market_map, num_strikes=35):
+    cols = [
+        "Call OI",
+        "Call Chg OI",
+        "Call Vol",
+        "Call LTP",
+        "Strike",
+        "Put LTP",
+        "Put Vol",
+        "Put Chg OI",
+        "Put OI",
+    ]
+    if spot_price is None:
+        return pd.DataFrame(columns=cols)
 
+    atm = int(round(spot_price / step_size) * step_size)
+    strikes = [int(atm + (i * step_size)) for i in range(-num_strikes, num_strikes + 1)]
 
-def detect_chart_pulse(candles: List[Dict[str, Any]], ltp: Optional[float], prev_close: Optional[float]) -> str:
-    if not candles or ltp is None:
-        return "Awaiting Candle Feed"
-    last = candles[-1]
-    o, h, l, c = last["open"], last["high"], last["low"], last["close"]
-    body = abs(c - o)
-    upper_wick = h - max(o, c)
-    lower_wick = min(o, c) - l
-    pat = "Normal Candle"
-    if body > 0 and lower_wick >= body * 2.0 and upper_wick <= body * 0.4:
-        pat = "Hammer Watch"
-    elif body > 0 and upper_wick >= body * 2.0 and lower_wick <= body * 0.4:
-        pat = "Shooting Star Watch"
+    lookup = {}
+    for c in contracts:
+        lookup[(c["strike"], c["type"])] = market_map.get(c["token"], {})
 
-    bias = "NEUTRAL"
-    if prev_close and prev_close > 0:
-        if ltp > prev_close:
-            bias = "UPSIDE vs Prev Close"
-        elif ltp < prev_close:
-            bias = "DOWNSIDE vs Prev Close"
-
-    return f"{bias} | Last 5m: {pat} (C: {c:,.2f})"
-
-
-def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str):
-    nodes_js = "["
-    for idx, ag in enumerate(agents):
-        angle = (idx / max(len(agents), 1)) * 2 * math.pi
-        rx = 0.31
-        ry = 0.28
-        nx = 0.50 + rx * (0.92 if idx % 2 == 0 else 1.0) * math.cos(angle)
-        ny = 0.52 + ry * math.sin(angle)
-        is_sel = "true" if ag.key == selected_key else "false"
-        nodes_js += (
-            f'{{key:"{ag.key}", title:"{ag.title}", role:"{ag.role}", '
-            f'status:"{ag.status}", color:"{ag.color}", detail:"{ag.detail}", '
-            f'x:{nx:.4f}, y:{ny:.4f}, selected:{is_sel}}},'
+    rows = []
+    for k in strikes:
+        ce = lookup.get((k, "CE"), {})
+        pe = lookup.get((k, "PE"), {})
+        rows.append(
+            {
+                "Call OI": ce.get("oi") if ce.get("oi") is not None else np.nan,
+                "Call Chg OI": ce.get("chg_oi") if ce.get("chg_oi") is not None else np.nan,
+                "Call Vol": ce.get("vol") if ce.get("vol") is not None else np.nan,
+                "Call LTP": ce.get("ltp") if ce.get("ltp") is not None else np.nan,
+                "Strike": k,
+                "Put LTP": pe.get("ltp") if pe.get("ltp") is not None else np.nan,
+                "Put Vol": pe.get("vol") if pe.get("vol") is not None else np.nan,
+                "Put Chg OI": pe.get("chg_oi") if pe.get("chg_oi") is not None else np.nan,
+                "Put OI": pe.get("oi") if pe.get("oi") is not None else np.nan,
+            }
         )
-    nodes_js += "]"
+    return pd.DataFrame(rows)
 
-    html_code = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <style>
-      body {{
-        margin: 0;
-        background: radial-gradient(circle at 30% 25%, #111c36 0%, #060913 72%);
-        color: #f8fafc;
-        font-family: Inter, system-ui, -apple-system, sans-serif;
-        overflow: hidden;
-      }}
-      .wrap {{
-        position: relative;
-        width: 100%;
-        height: 410px;
-        border: 1px solid #1e293b;
-        border-radius: 14px;
-        overflow: hidden;
-      }}
-      .header {{
-        position: absolute;
-        top: 10px;
-        left: 12px;
-        z-index: 2;
-        font-size: 13px;
-        color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.85);
-        padding: 6px 10px;
-        border-radius: 8px;
-        border: 1px solid rgba(148, 163, 184, 0.25);
-      }}
-      canvas {{ display: block; width: 100%; height: 100%; }}
-    </style>
-    </head>
-    <body>
-      <div class="wrap">
-        <div class="header"><b>Agent Constellation</b> • 8 Agents Network</div>
-        <canvas id="c"></canvas>
-      </div>
-      <script>
-        const canvas = document.getElementById("c");
-        const ctx = canvas.getContext("2d");
-        const nodes = {nodes_js};
 
-        function resize() {{
-          const rect = canvas.parentElement.getBoundingClientRect();
-          canvas.width = rect.width;
-          canvas.height = rect.height;
-        }}
-        resize();
-        window.addEventListener("resize", resize);
-
-        let t = 0;
-        function draw() {{
-          t += 0.03;
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-          ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
-          for (let i = 0; i < 36; i++) {{
-            const sx = ((i * 97 + t * 8) % canvas.width);
-            const sy = ((i * 53) % canvas.height);
-            ctx.beginPath();
-            ctx.arc(sx, sy, 1.3, 0, Math.PI * 2);
-            ctx.fill();
-          }}
-
-          const coords = nodes.map(n => ({{
-            ...n,
-            px: n.x * canvas.width,
-            py: n.y * canvas.height
-          }}));
-
-          for (let i = 0; i < coords.length; i++) {{
-            for (let j = i + 1; j < coords.length; j++) {{
-              if ((i + j) % 2 === 0 || coords[i].selected || coords[j].selected) {{
-                ctx.strokeStyle = (coords[i].selected || coords[j].selected)
-                  ? "rgba(56, 189, 248, 0.48)"
-                  : "rgba(100, 116, 139, 0.18)";
-                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 1.8 : 1;
-                ctx.beginPath();
-                ctx.moveTo(coords[i].px, coords[i].py);
-                ctx.lineTo(coords[j].px, coords[j].py);
-                ctx.stroke();
-              }}
-            }}
-          }}
-
-          coords.forEach((n, idx) => {{
-            const pulse = 1 + 0.12 * Math.sin(t * 2.2 + idx);
-            const baseR = n.selected ? 23 : 18;
-            const r = baseR * pulse;
-
-            const grad = ctx.createRadialGradient(n.px, n.py, 2, n.px, n.py, r * 2.1);
-            grad.addColorStop(0, n.color + "AA");
-            grad.addColorStop(1, n.color + "00");
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.arc(n.px, n.py, r * 2.1, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.fillStyle = n.color;
-            ctx.beginPath();
-            ctx.arc(n.px, n.py, r * 0.68, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (n.selected) {{
-              ctx.strokeStyle = "#ffffff";
-              ctx.lineWidth = 2.2;
-              ctx.beginPath();
-              ctx.arc(n.px, n.py, r * 0.92, 0, Math.PI * 2);
-              ctx.stroke();
-            }}
-
-            ctx.fillStyle = "#f8fafc";
-            ctx.font = "bold 12px sans-serif";
-            ctx.textAlign = "center";
-            ctx.fillText(n.title, n.px, n.py + r * 0.68 + 15);
-
-            ctx.fillStyle = "#cbd5e1";
-            ctx.font = "10px sans-serif";
-            ctx.fillText(n.status, n.px, n.py + r * 0.68 + 28);
-          }});
-
-          requestAnimationFrame(draw);
-        }}
-        draw();
-      </script>
-    </body>
-    </html>
-    """
-    components.html(html_code, height=425)
+def fmt_val(val, suffix=""):
+    if val is None:
+        return "N/A"
+    return f"{val}{suffix}"
 
 
 def main():
-    st.set_page_config(page_title="My AI Trading Brain — SmartAPI Live", layout="wide")
+    st.title("My AI Trading Brain")
 
-    if "kill_switch" not in st.session_state:
-        st.session_state.kill_switch = False
+    c_top1, c_top2, c_top3 = st.columns([2, 1, 1])
+    with c_top1:
+        smart_api, status_msg = get_smartapi_client()
+        st.caption(f"SmartAPI Status: **{status_msg}**")
+    with c_top2:
+        auto_refresh = st.toggle("15s Auto Refresh", value=False)
+    with c_top3:
+        if st.button("Refresh Now"):
+            st.cache_resource.clear()
+            st.cache_data.clear()
+            st.rerun()
 
-    st.markdown(
-        """
-        <style>
-          .stApp { background-color: #050811; color: #f8fafc; }
-          label, .stSelectbox label { color: #e2e8f0 !important; font-size: 14px !important; font-weight: 600 !important; }
-          div[data-baseweb="select"] > div {
-            background-color: #111827 !important;
-            color: #f8fafc !important;
-            border-color: #334155 !important;
-          }
-          div.stButton > button {
-            background-color: #7f1d1d !important;
-            color: #ffffff !important;
-            border: 1px solid #ef4444 !important;
-            font-size: 15px !important;
-            font-weight: 700 !important;
-            padding: 10px 14px !important;
-          }
-          .panel-card {
-            background: #0d1322;
-            border: 1px solid #1e293b;
-            border-radius: 14px;
-            padding: 16px;
-            margin-bottom: 12px;
-          }
-          .idx-card {
-            background: #0d1322;
-            border: 1px solid #1e293b;
-            border-radius: 12px;
-            padding: 14px;
-            margin-bottom: 10px;
-          }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.divider()
 
-    client, conn_msg = init_smartapi_client()
-    snapshot = fetch_real_smartapi_snapshot(client)
-    indices_feed = snapshot["indices"]
-    candles_by_idx = snapshot["candles_by_index"]
-    global_feed = snapshot["global"]
-    has_live_data = bool(snapshot.get("connected"))
+    st.subheader("1. Market Indices")
+    quotes = [get_index_quote(smart_api, cfg, status_msg) for cfg in INDEX_CONFIG]
+    for row_start in range(0, len(quotes), 3):
+        cols = st.columns(3)
+        for idx, q in enumerate(quotes[row_start : row_start + 3]):
+            with cols[idx]:
+                ltp_txt = fmt_val(q["ltp"])
+                chg_txt = f"{q['chg_pct']:+.2f}%" if q["chg_pct"] is not None else "N/A"
+                st.metric(q["name"], ltp_txt, chg_txt if q["chg_pct"] is not None else None)
+                st.caption(f"Prev Close: {fmt_val(q['prev_close'])}")
 
-    now_ist = datetime.now(IST)
-    market_open = (now_ist.weekday() < 5) and (time(9, 15) <= now_ist.time() <= time(15, 30))
+    st.divider()
 
-    st.markdown("## 🧠 My AI Trading Brain")
-    st.caption(f"SmartAPI Status: {conn_msg} • Market Session: {'OPEN (09:15–15:30 IST)' if market_open else 'CLOSED'}")
+    index_names = [c["name"] for c in INDEX_CONFIG]
+    selected_name = st.selectbox("Select Index", index_names, index=0)
+    selected_cfg = next(c for c in INDEX_CONFIG if c["name"] == selected_name)
+    sel_q = next(q for q in quotes if q["name"] == selected_name)
 
-    btn_label = "🛑 KILL / EMERGENCY STOP" if not st.session_state.kill_switch else "✅ RESUME SYSTEM"
-    if st.button(btn_label, use_container_width=True):
-        st.session_state.kill_switch = not st.session_state.kill_switch
+    st.subheader(f"2. Price Levels & Support / Resistance — {selected_name}")
+    p1, p2, p3, p4, p5 = st.columns(5)
+    p1.metric("LTP", fmt_val(sel_q["ltp"]))
+    p2.metric("Prev Close", fmt_val(sel_q["prev_close"]))
+    p3.metric("Open", fmt_val(sel_q["open"]))
+    p4.metric("Day High", fmt_val(sel_q["day_high"]))
+    p5.metric("Day Low", fmt_val(sel_q["day_low"]))
+
+    sr1, sr2, sr3, sr4 = st.columns(4)
+    sr1.metric("Support 1 (S1)", sel_q["s1"])
+    sr2.metric("Support 2 (S2)", sel_q["s2"])
+    sr3.metric("Resistance 1 (R1)", sel_q["r1"])
+    sr4.metric("Resistance 2 (R2)", sel_q["r2"])
+
+    st.divider()
+
+    scrip_df = load_scrip_master()
+    oc_df = pd.DataFrame()
+    expiry_label = None
+    pcr_val = "N/A"
+    max_pain_val = "N/A"
+    writing_val = "N/A"
+    buildup_val = "N/A"
+    strikes_range = 35
+
+    if selected_cfg["has_oc"] and sel_q["ltp"] is not None and not scrip_df.empty:
+        expiry_label, contracts = get_option_contracts(
+            scrip_df,
+            selected_cfg["fo_exch"],
+            selected_cfg["fo_name"],
+            sel_q["ltp"],
+            selected_cfg["step"],
+            num_strikes=strikes_range,
+        )
+        market_map = fetch_option_market_data(smart_api, contracts)
+        oc_df = build_option_chain_df(
+            sel_q["ltp"],
+            selected_cfg["step"],
+            contracts,
+            market_map,
+            num_strikes=strikes_range,
+        )
+        if not oc_df.empty:
+            total_call_oi = oc_df["Call OI"].sum(skipna=True)
+            total_put_oi = oc_df["Put OI"].sum(skipna=True)
+            if total_call_oi > 0:
+                pcr_val = round(total_put_oi / total_call_oi, 2)
+            max_pain_val = calculate_max_pain(oc_df)
+
+            total_call_chg_oi = oc_df["Call Chg OI"].sum(skipna=True) if oc_df["Call Chg OI"].notna().any() else None
+            total_put_chg_oi = oc_df["Put Chg OI"].sum(skipna=True) if oc_df["Put Chg OI"].notna().any() else None
+            writing_val = classify_writing(total_call_chg_oi, total_put_chg_oi)
+
+            net_oi_chg_val = None
+            if total_call_chg_oi is not None or total_put_chg_oi is not None:
+                net_oi_chg_val = (total_call_chg_oi or 0.0) + (total_put_chg_oi or 0.0)
+
+            net_oi_chg_pct = None
+            prev_total_oi = (total_call_oi + total_put_oi) - (net_oi_chg_val or 0.0)
+            if net_oi_chg_val is not None and prev_total_oi > 0:
+                net_oi_chg_pct = (net_oi_chg_val / prev_total_oi) * 100.0
+
+            buildup_val = classify_buildup(sel_q["chg_pct"], net_oi_chg_val, net_oi_chg_pct)
+
+    st.subheader(f"3. PCR, Max Pain, Call/Put Writing & Buildup — {selected_name}")
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("PCR", str(pcr_val))
+    d2.metric("Max Pain", str(max_pain_val))
+    d3.metric("Writing", str(writing_val))
+    d4.metric("Buildup", str(buildup_val))
+
+    st.divider()
+
+    exp_text = f" (Expiry: {expiry_label})" if expiry_label else ""
+    st.subheader(f"4. Option Chain — {selected_name}{exp_text}")
+    if not selected_cfg["has_oc"]:
+        st.info("Option chain not applicable for this index.")
+    elif sel_q["ltp"] is None:
+        st.info("Spot LTP unavailable.")
+    else:
+        st.dataframe(oc_df.fillna("N/A"), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    with st.expander("5. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
+        query_kw = st.text_input("Search symbol or name in OpenAPIScripMaster", value="GIFT")
+        if not scrip_df.empty and query_kw.strip():
+            found_df = search_scrip_tokens(scrip_df, query_kw)
+            if found_df.empty:
+                st.caption(f"No matching contract found for '{query_kw}' in OpenAPIScripMaster.")
+            else:
+                st.dataframe(found_df, use_container_width=True, hide_index=True)
+        elif scrip_df.empty:
+            st.caption("Scrip Master not loaded.")
+
+    if auto_refresh:
+        time.sleep(15)
         st.rerun()
-
-    if st.session_state.kill_switch:
-        st.error("EMERGENCY STOP ACTIVE: सभी नए पेपर-ट्रेड और ऑटो सिग्नल रोके गए हैं।")
-
-    if not has_live_data:
-        st.warning(f"SmartAPI कनेक्शन सक्रिय नहीं है ({conn_msg})। कृपया Streamlit Secrets / Env में क्रेडेंशियल्स सेट करें—कोई सैंपल डेटा नहीं दिखाया जा रहा है।")
-
-    selected_idx = st.selectbox("Select Active Index:", list(indices_feed.keys()), index=0)
-    cur_info = indices_feed[selected_idx]
-    cur_candles = candles_by_idx.get(selected_idx, [])
-    pulse_text = detect_chart_pulse(cur_candles, cur_info.get("ltp"), cur_info.get("prev_close"))
-
-    agent_status_live = "AWAITING FEED" if not has_live_data else ("PAUSED" if st.session_state.kill_switch else "LIVE")
-
-    agents: List[AgentNode] = [
-        AgentNode("session", "SessionGuard", "Market Hours & Filter", "OPEN" if market_open else "CLOSED", "#38bdf8", f"IST समय: {now_ist.strftime('%H:%M:%S')} | {'बाज़ार खुला' if market_open else 'बाज़ार बंद'}।"),
-        AgentNode("chart", "ChartPulse", "Trend, Candles & Patterns", agent_status_live, "#22c55e", f"{selected_idx}: {pulse_text}"),
-        AgentNode("oc", "OptionChain", "Call/Put OI & Chg OI", agent_status_live, "#a855f7", "लाइव ऑप्शन चेन फीड से जुड़ने के लिए तैयार।"),
-        AgentNode("pcr", "PcrMaxPain", "PCR & Max Pain", agent_status_live, "#f59e0b", "लाइव PCR और Max Pain फीड की प्रतीक्षा।"),
-        AgentNode("sr", "SupportResist", "S1/S2 & R1/R2 Zones", agent_status_live, "#06b6d4", "लाइव सपोर्ट और रेजिस्टेंस स्तर।"),
-        AgentNode("breakout", "BreakoutWatch", "Breakout / Breakdown", agent_status_live, "#60a5fa", "लाइव ब्रेकआउट / ब्रेकडाउन निगरानी।"),
-        AgentNode("trap", "TrapHunter", "Fake-Move & Trap Filter", agent_status_live, "#f43f5e", "झूठी चाल और ट्रैप चेतावनी।"),
-        AgentNode("risk", "RiskAndPaper", "Auto Paper + Target/TSL", agent_status_live, "#10b981", "असली सिग्नल आने पर ही पेपर-ट्रेड, SL, Trailing SL और Target।"),
-    ]
-
-    selected_title = st.selectbox("Inspect Agent Detail:", [a.title for a in agents], index=1)
-    selected_agent = next(a for a in agents if a.title == selected_title)
-
-    left_col, right_col = st.columns([1.45, 1])
-
-    with left_col:
-        render_agent_constellation_canvas(agents, selected_agent.key)
-        st.markdown(
-            f"""
-            <div class="panel-card">
-                <div style="font-size:18px;font-weight:700;color:{selected_agent.color};">
-                    {selected_agent.title} — <span style="color:#f8fafc;">{selected_agent.role}</span>
-                </div>
-                <div style="font-size:15px;color:#cbd5e1;margin-top:6px;">Status: <b>{selected_agent.status}</b></div>
-                <div style="font-size:15px;color:#f8fafc;margin-top:8px;line-height:1.55;">{selected_agent.detail}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    with right_col:
-        st.markdown(
-            f"""
-            <div class="panel-card">
-                <div style="font-size:14px;color:#94a3b8;font-weight:700;">{selected_idx} LIVE SNAPSHOT</div>
-                <div style="font-size:26px;font-weight:800;color:#f8fafc;margin-top:4px;">{fmt_num(cur_info.get("ltp"))}</div>
-                <div style="font-size:14px;color:#cbd5e1;margin-top:8px;line-height:1.7;">
-                    <b>Chg %:</b> {fmt_num(cur_info.get("chg_pct"))}% | <b>Prev Close:</b> {fmt_num(cur_info.get("prev_close"))}<br>
-                    <b>Candles Loaded:</b> {len(cur_candles)} (5m)
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.markdown("### 🇮🇳 Indian Indices")
-    cols = st.columns(3)
-    for i, (name, info) in enumerate(indices_feed.items()):
-        with cols[i % 3]:
-            st.markdown(
-                f"""
-                <div class="idx-card">
-                    <div style="font-size:15px;color:#94a3b8;font-weight:700;">{name}</div>
-                    <div style="font-size:21px;color:#f8fafc;font-weight:800;margin-top:3px;">{fmt_num(info.get("ltp"))}</div>
-                    <div style="font-size:13px;color:#cbd5e1;margin-top:4px;">Prev: {fmt_num(info.get("prev_close"))}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    st.markdown(
-        f"""
-        <div class="idx-card" style="border-left:5px solid #38bdf8;margin-top:6px;">
-            <div style="font-size:17px;font-weight:700;color:#f8fafc;">🌐 Global & Gap Radar</div>
-            <div style="font-size:14px;color:#e2e8f0;margin-top:6px;line-height:1.6;">
-                <b>GIFT Nifty:</b> {fmt_num(global_feed.get("gift_nifty"))} |
-                <b>Dow Jones:</b> {fmt_num(global_feed.get("dow_jones"))} |
-                <b>India VIX:</b> {fmt_num(global_feed.get("india_vix"))}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 
 if __name__ == "__main__":
