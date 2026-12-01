@@ -1,11 +1,13 @@
 import datetime
 import math
 import time
+from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pyotp
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 from SmartApi import SmartConnect
 
 st.set_page_config(
@@ -14,6 +16,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+IST = ZoneInfo("Asia/Kolkata")
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 INDEX_CONFIG = [
@@ -303,6 +306,7 @@ def get_index_quote(smart_api, cfg, status_msg):
     if ltp is not None and prev_close not in (None, 0):
         chg_pct = round(((ltp - prev_close) / prev_close) * 100, 2)
 
+    s1_num = s2_num = r1_num = r2_num = None
     s1_str, s2_str, r1_str, r2_str = "N/A", "N/A", "N/A", "N/A"
     ref_h = day_high if day_high is not None else prev_high
     ref_l = day_low if day_low is not None else prev_low
@@ -310,10 +314,14 @@ def get_index_quote(smart_api, cfg, status_msg):
     if None not in (ref_h, ref_l, ref_c):
         pivot = (ref_h + ref_l + ref_c) / 3.0
         rng = ref_h - ref_l
-        s1_str = f"{round((2 * pivot) - ref_h, 2)}"
-        r1_str = f"{round((2 * pivot) - ref_l, 2)}"
-        s2_str = f"{round(pivot - rng, 2)}"
-        r2_str = f"{round(pivot + rng, 2)}"
+        s1_num = round((2 * pivot) - ref_h, 2)
+        r1_num = round((2 * pivot) - ref_l, 2)
+        s2_num = round(pivot - rng, 2)
+        r2_num = round(pivot + rng, 2)
+        s1_str = f"{s1_num}"
+        r1_str = f"{r1_num}"
+        s2_str = f"{s2_num}"
+        r2_str = f"{r2_num}"
 
     return {
         "name": cfg["name"],
@@ -329,6 +337,10 @@ def get_index_quote(smart_api, cfg, status_msg):
         "s2": s2_str,
         "r1": r1_str,
         "r2": r2_str,
+        "s1_num": s1_num,
+        "s2_num": s2_num,
+        "r1_num": r1_num,
+        "r2_num": r2_num,
     }
 
 
@@ -487,8 +499,387 @@ def fmt_val(val, suffix=""):
     return f"{val}{suffix}"
 
 
+def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc_df, kill_switch):
+    now_ist = datetime.datetime.now(IST)
+    market_open = (now_ist.weekday() < 5) and (datetime.time(9, 15) <= now_ist.time() <= datetime.time(15, 30))
+
+    ltp = sel_q.get("ltp")
+    prev_close = sel_q.get("prev_close")
+    open_p = sel_q.get("open")
+    day_high = sel_q.get("day_high")
+    day_low = sel_q.get("day_low")
+    s1 = sel_q.get("s1_num")
+    r1 = sel_q.get("r1_num")
+
+    # 1. SessionGuard
+    sess_status = "OPEN" if market_open else "CLOSED"
+    sess_detail = f"IST {now_ist.strftime('%H:%M:%S')} — {'लाइव मार्केट सत्र सक्रिय' if market_open else 'बाज़ार बंद (केवल विश्लेषण मोड)'}"
+
+    # 2. ChartPulse
+    if ltp is None:
+        chart_status = "NO DATA"
+        chart_detail = "LTP डेटा उपलब्ध नहीं।"
+        trend_dir = "NEUTRAL"
+    else:
+        if prev_close is not None and ltp > prev_close and (open_p is None or ltp >= open_p):
+            trend_dir = "BULLISH"
+            chart_status = "BULLISH"
+        elif prev_close is not None and ltp < prev_close and (open_p is None or ltp <= open_p):
+            trend_dir = "BEARISH"
+            chart_status = "BEARISH"
+        else:
+            trend_dir = "SIDEWAYS"
+            chart_status = "RANGE"
+        chart_detail = f"LTP: {ltp} | Open: {fmt_val(open_p)} | High: {fmt_val(day_high)} | Low: {fmt_val(day_low)} ({trend_dir})"
+
+    # 3. OptionChain
+    max_call_strike = "N/A"
+    max_put_strike = "N/A"
+    if not oc_df.empty and oc_df["Call OI"].notna().any():
+        idx_c = oc_df["Call OI"].idxmax()
+        max_call_strike = int(oc_df.loc[idx_c, "Strike"])
+    if not oc_df.empty and oc_df["Put OI"].notna().any():
+        idx_p = oc_df["Put OI"].idxmax()
+        max_put_strike = int(oc_df.loc[idx_p, "Strike"])
+
+    if max_call_strike == "N/A" and max_put_strike == "N/A":
+        oc_status = "N/A"
+        oc_detail = "इस इंडेक्स के लिए ऑप्शन चेन OI उपलब्ध नहीं।"
+    else:
+        oc_status = "LIVE"
+        oc_detail = f"Max Call OI (Resistance): {max_call_strike} | Max Put OI (Support): {max_put_strike} | Writing: {writing_val}"
+
+    # 4. PcrMaxPain
+    if pcr_val == "N/A":
+        pcr_status = "N/A"
+        pcr_detail = "PCR / Max Pain डेटा उपलब्ध नहीं।"
+    else:
+        pcr_num = float(pcr_val)
+        pcr_bias = "Bullish PCR" if pcr_num >= 1.1 else ("Bearish PCR" if pcr_num <= 0.75 else "Neutral PCR")
+        pcr_status = "CAUTION" if pcr_num <= 0.75 else "ACTIVE"
+        pcr_detail = f"PCR: {pcr_val} ({pcr_bias}) | Max Pain: {max_pain_val} | Buildup: {buildup_val}"
+
+    # 5. SupportResist
+    if ltp is None or s1 is None or r1 is None:
+        sr_status = "N/A"
+        sr_detail = "S1/R1 स्तर उपलब्ध नहीं।"
+    else:
+        dist_r1 = round(r1 - ltp, 2)
+        dist_s1 = round(ltp - s1, 2)
+        sr_status = "ACTIVE"
+        sr_detail = f"S1: {sel_q['s1']} (दूरी {dist_s1} pts) | R1: {sel_q['r1']} (दूरी {dist_r1} pts)"
+
+    # 6. BreakoutWatch
+    if ltp is None or day_high is None or day_low is None:
+        bo_status = "IDLE"
+        bo_detail = "ब्रेकआउट निगरानी प्रतीक्षा में।"
+    else:
+        if r1 is not None and ltp >= r1:
+            bo_status = "BREAKOUT"
+            bo_detail = f"R1 ({sel_q['r1']}) के ऊपर ब्रेकआउट सक्रिय!"
+        elif s1 is not None and ltp <= s1:
+            bo_status = "BREAKDOWN"
+            bo_detail = f"S1 ({sel_q['s1']}) के नीचे ब्रेकडाउन सक्रिय!"
+        else:
+            bo_status = "WATCHING"
+            bo_detail = f"Day High {day_high} और Day Low {day_low} के बीच रेंज में।"
+
+    # 7. TrapHunter
+    if buildup_val in ("Price Move (Flat OI)", "Unwinding / Neutral") or writing_val == "Unwinding / Neutral":
+        trap_status = "WARN"
+        trap_detail = f"चेतावनी: {buildup_val} — बिना OI समर्थन की चाल, ट्रैप से बचें।"
+    elif buildup_val == "N/A":
+        trap_status = "IDLE"
+        trap_detail = "OI ट्रैप डेटा उपलब्ध नहीं।"
+    else:
+        trap_status = "CLEAR"
+        trap_detail = f"साफ़ संकेत: {buildup_val} और {writing_val} मेल खा रहे हैं।"
+
+    # 8. RiskAndPaper (Only real confirmed setup, no fake numbers)
+    setup_signal = "NONE"
+    if not kill_switch and market_open and ltp is not None and trap_status != "WARN":
+        if trend_dir == "BULLISH" and buildup_val in ("Long Buildup", "Short Covering"):
+            setup_signal = "BUY CE / BULLISH"
+        elif trend_dir == "BEARISH" and buildup_val in ("Short Buildup", "Long Unwinding"):
+            setup_signal = "BUY PE / BEARISH"
+
+    if kill_switch:
+        risk_status = "KILLED"
+        risk_detail = "EMERGENCY STOP सक्रिय: कोई नया पेपर-ट्रेड नहीं खुलेगा।"
+    elif setup_signal == "NONE":
+        risk_status = "STANDBY"
+        risk_detail = "कन्फर्म लाइव सेटअप की प्रतीक्षा (नियम: बिना स्टॉपलॉस और OI कन्फर्मेशन के ट्रेड नहीं)।"
+    else:
+        risk_status = "SIGNAL"
+        risk_detail = f"असली सेटअप मिला: {setup_signal} @ {ltp}"
+
+    agents = [
+        {"key": "session", "title": "SessionGuard", "role": "Market Hours", "status": sess_status, "color": "#38bdf8", "detail": sess_detail},
+        {"key": "chart", "title": "ChartPulse", "role": "Live Price Trend", "status": chart_status, "color": "#22c55e", "detail": chart_detail},
+        {"key": "oc", "title": "OptionChain", "role": "Call/Put OI Walls", "status": oc_status, "color": "#a855f7", "detail": oc_detail},
+        {"key": "pcr", "title": "PcrMaxPain", "role": "PCR & Max Pain", "status": pcr_status, "color": "#f59e0b", "detail": pcr_detail},
+        {"key": "sr", "title": "SupportResist", "role": "S1/S2 & R1/R2", "status": sr_status, "color": "#06b6d4", "detail": sr_detail},
+        {"key": "breakout", "title": "BreakoutWatch", "role": "Breakout / Breakdown", "status": bo_status, "color": "#60a5fa", "detail": bo_detail},
+        {"key": "trap", "title": "TrapHunter", "role": "Fake-Move Filter", "status": trap_status, "color": "#f43f5e", "detail": trap_detail},
+        {"key": "risk", "title": "RiskAndPaper", "role": "Paper Engine + SL/TSL", "status": risk_status, "color": "#10b981", "detail": risk_detail},
+    ]
+    return agents, setup_signal, market_open
+
+
+def render_agent_constellation(agents, selected_key):
+    nodes_js = "["
+    for idx, ag in enumerate(agents):
+        angle = (idx / max(len(agents), 1)) * 2 * math.pi
+        nx = 0.50 + 0.31 * (0.92 if idx % 2 == 0 else 1.0) * math.cos(angle)
+        ny = 0.52 + 0.28 * math.sin(angle)
+        is_sel = "true" if ag["key"] == selected_key else "false"
+        nodes_js += (
+            f'{{key:"{ag["key"]}", title:"{ag["title"]}", status:"{ag["status"]}", '
+            f'color:"{ag["color"]}", x:{nx:.4f}, y:{ny:.4f}, selected:{is_sel}}},'
+        )
+    nodes_js += "]"
+
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <style>
+      body {{
+        margin: 0;
+        background: radial-gradient(circle at 30% 25%, #111c36 0%, #060913 72%);
+        color: #f8fafc;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        overflow: hidden;
+      }}
+      .wrap {{
+        position: relative;
+        width: 100%;
+        height: 390px;
+        border: 1px solid #1e293b;
+        border-radius: 14px;
+        overflow: hidden;
+      }}
+      .header {{
+        position: absolute;
+        top: 10px;
+        left: 12px;
+        z-index: 2;
+        font-size: 13px;
+        color: #e2e8f0;
+        background: rgba(15, 23, 42, 0.85);
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 163, 184, 0.25);
+      }}
+      canvas {{ display: block; width: 100%; height: 100%; }}
+    </style>
+    </head>
+    <body>
+      <div class="wrap">
+        <div class="header"><b>Agent Constellation</b> • 8 Live SmartAPI Agents</div>
+        <canvas id="c"></canvas>
+      </div>
+      <script>
+        const canvas = document.getElementById("c");
+        const ctx = canvas.getContext("2d");
+        const nodes = {nodes_js};
+
+        function resize() {{
+          const rect = canvas.parentElement.getBoundingClientRect();
+          canvas.width = rect.width;
+          canvas.height = rect.height;
+        }}
+        resize();
+        window.addEventListener("resize", resize);
+
+        let t = 0;
+        function draw() {{
+          t += 0.03;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
+          for (let i = 0; i < 36; i++) {{
+            const sx = ((i * 97 + t * 8) % canvas.width);
+            const sy = ((i * 53) % canvas.height);
+            ctx.beginPath();
+            ctx.arc(sx, sy, 1.3, 0, Math.PI * 2);
+            ctx.fill();
+          }}
+
+          const coords = nodes.map(n => ({{
+            ...n,
+            px: n.x * canvas.width,
+            py: n.y * canvas.height
+          }}));
+
+          for (let i = 0; i < coords.length; i++) {{
+            for (let j = i + 1; j < coords.length; j++) {{
+              if ((i + j) % 2 === 0 || coords[i].selected || coords[j].selected) {{
+                ctx.strokeStyle = (coords[i].selected || coords[j].selected)
+                  ? "rgba(56, 189, 248, 0.48)"
+                  : "rgba(100, 116, 139, 0.18)";
+                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 1.8 : 1;
+                ctx.beginPath();
+                ctx.moveTo(coords[i].px, coords[i].py);
+                ctx.lineTo(coords[j].px, coords[j].py);
+                ctx.stroke();
+              }}
+            }}
+          }}
+
+          coords.forEach((n, idx) => {{
+            const pulse = 1 + 0.12 * Math.sin(t * 2.2 + idx);
+            const baseR = n.selected ? 22 : 17;
+            const r = baseR * pulse;
+
+            const grad = ctx.createRadialGradient(n.px, n.py, 2, n.px, n.py, r * 2.1);
+            grad.addColorStop(0, n.color + "AA");
+            grad.addColorStop(1, n.color + "00");
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(n.px, n.py, r * 2.1, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = n.color;
+            ctx.beginPath();
+            ctx.arc(n.px, n.py, r * 0.68, 0, Math.PI * 2);
+            ctx.fill();
+
+            if (n.selected) {{
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 2.2;
+              ctx.beginPath();
+              ctx.arc(n.px, n.py, r * 0.92, 0, Math.PI * 2);
+              ctx.stroke();
+            }}
+
+            ctx.fillStyle = "#f8fafc";
+            ctx.font = "bold 12px sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(n.title, n.px, n.py + r * 0.68 + 15);
+
+            ctx.fillStyle = "#cbd5e1";
+            ctx.font = "10px sans-serif";
+            ctx.fillText(n.status, n.px, n.py + r * 0.68 + 28);
+          }});
+
+          requestAnimationFrame(draw);
+        }}
+        draw();
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=405)
+
+
+def update_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
+    if "paper_capital" not in st.session_state:
+        st.session_state.paper_capital = 100000.0
+    if "paper_pos" not in st.session_state:
+        st.session_state.paper_pos = None
+    if "paper_history" not in st.session_state:
+        st.session_state.paper_history = []
+
+    pos = st.session_state.paper_pos
+
+    if kill_switch and pos is not None:
+        exit_p = spot_ltp if spot_ltp is not None else pos["entry"]
+        pnl_pts = (exit_p - pos["entry"]) if pos["side"] == "BUY" else (pos["entry"] - exit_p)
+        st.session_state.paper_capital += pnl_pts * pos["qty"]
+        st.session_state.paper_history.append({**pos, "exit": exit_p, "reason": "EMERGENCY KILL", "pnl": round(pnl_pts * pos["qty"], 2)})
+        st.session_state.paper_pos = None
+        return
+
+    if pos is not None and spot_ltp is not None:
+        if pos["side"] == "BUY":
+            if spot_ltp > pos["peak"]:
+                pos["peak"] = spot_ltp
+                pos["tsl"] = max(pos["tsl"], round(pos["peak"] - pos["sl_pts"], 2))
+            if spot_ltp <= pos["tsl"]:
+                pnl = round((spot_ltp - pos["entry"]) * pos["qty"], 2)
+                st.session_state.paper_capital += pnl
+                st.session_state.paper_history.append({**pos, "exit": spot_ltp, "reason": "SL / TSL HIT", "pnl": pnl})
+                st.session_state.paper_pos = None
+            elif spot_ltp >= pos["t2"]:
+                pnl = round((spot_ltp - pos["entry"]) * pos["qty"], 2)
+                st.session_state.paper_capital += pnl
+                st.session_state.paper_history.append({**pos, "exit": spot_ltp, "reason": "TARGET 2 HIT", "pnl": pnl})
+                st.session_state.paper_pos = None
+        else:
+            if spot_ltp < pos["peak"]:
+                pos["peak"] = spot_ltp
+                pos["tsl"] = min(pos["tsl"], round(pos["peak"] + pos["sl_pts"], 2))
+            if spot_ltp >= pos["tsl"]:
+                pnl = round((pos["entry"] - spot_ltp) * pos["qty"], 2)
+                st.session_state.paper_capital += pnl
+                st.session_state.paper_history.append({**pos, "exit": spot_ltp, "reason": "SL / TSL HIT", "pnl": pnl})
+                st.session_state.paper_pos = None
+            elif spot_ltp <= pos["t2"]:
+                pnl = round((pos["entry"] - spot_ltp) * pos["qty"], 2)
+                st.session_state.paper_capital += pnl
+                st.session_state.paper_history.append({**pos, "exit": spot_ltp, "reason": "TARGET 2 HIT", "pnl": pnl})
+                st.session_state.paper_pos = None
+
+    if st.session_state.paper_pos is None and not kill_switch and spot_ltp is not None and setup_signal != "NONE":
+        sl_pts = round(max(15.0, spot_ltp * 0.0012), 2)
+        if "BULLISH" in setup_signal:
+            st.session_state.paper_pos = {
+                "index": selected_name,
+                "side": "BUY",
+                "setup": setup_signal,
+                "entry": spot_ltp,
+                "peak": spot_ltp,
+                "sl_pts": sl_pts,
+                "sl": round(spot_ltp - sl_pts, 2),
+                "tsl": round(spot_ltp - sl_pts, 2),
+                "t1": round(spot_ltp + sl_pts * 1.5, 2),
+                "t2": round(spot_ltp + sl_pts * 2.5, 2),
+                "qty": 50,
+            }
+        elif "BEARISH" in setup_signal:
+            st.session_state.paper_pos = {
+                "index": selected_name,
+                "side": "SELL",
+                "setup": setup_signal,
+                "entry": spot_ltp,
+                "peak": spot_ltp,
+                "sl_pts": sl_pts,
+                "sl": round(spot_ltp + sl_pts, 2),
+                "tsl": round(spot_ltp + sl_pts, 2),
+                "t1": round(spot_ltp - sl_pts * 1.5, 2),
+                "t2": round(spot_ltp - sl_pts * 2.5, 2),
+                "qty": 50,
+            }
+
+
 def main():
-    st.title("My AI Trading Brain")
+    if "kill_switch" not in st.session_state:
+        st.session_state.kill_switch = False
+
+    st.markdown(
+        """
+        <style>
+          .stApp { background-color: #050811; color: #f8fafc; }
+          label, .stSelectbox label { color: #e2e8f0 !important; font-weight: 600 !important; }
+          div[data-baseweb="select"] > div {
+            background-color: #111827 !important;
+            color: #f8fafc !important;
+            border-color: #334155 !important;
+          }
+          .agent-card {
+            background: #0d1322;
+            border: 1px solid #1e293b;
+            border-radius: 14px;
+            padding: 15px;
+            margin-bottom: 10px;
+          }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.title("🧠 My AI Trading Brain")
 
     c_top1, c_top2, c_top3 = st.columns([2, 1, 1])
     with c_top1:
@@ -502,8 +893,18 @@ def main():
             st.cache_data.clear()
             st.rerun()
 
+    # Emergency Kill Switch
+    kill_label = "🛑 KILL / EMERGENCY STOP" if not st.session_state.kill_switch else "✅ RESUME SYSTEM"
+    if st.button(kill_label, type="primary", use_container_width=True):
+        st.session_state.kill_switch = not st.session_state.kill_switch
+        st.rerun()
+
+    if st.session_state.kill_switch:
+        st.error("EMERGENCY STOP ACTIVE: सभी नए पेपर-ट्रेड और ऑटो सिग्नल बंद हैं।")
+
     st.divider()
 
+    # 1. Market Indices (Original Live SmartAPI Logic)
     st.subheader("1. Market Indices")
     quotes = [get_index_quote(smart_api, cfg, status_msg) for cfg in INDEX_CONFIG]
     for row_start in range(0, len(quotes), 3):
@@ -522,6 +923,7 @@ def main():
     selected_cfg = next(c for c in INDEX_CONFIG if c["name"] == selected_name)
     sel_q = next(q for q in quotes if q["name"] == selected_name)
 
+    # 2. Price Levels & Support / Resistance
     st.subheader(f"2. Price Levels & Support / Resistance — {selected_name}")
     p1, p2, p3, p4, p5 = st.columns(5)
     p1.metric("LTP", fmt_val(sel_q["ltp"]))
@@ -538,6 +940,7 @@ def main():
 
     st.divider()
 
+    # 3 & 4. Option Chain, PCR, Max Pain, Writing & Buildup
     scrip_df = load_scrip_master()
     oc_df = pd.DataFrame()
     expiry_label = None
@@ -595,8 +998,88 @@ def main():
 
     st.divider()
 
+    # NEW SECTION: 8 AI Agents Constellation + Real Paper Trading Engine
+    st.subheader(f"4. AI Agent Constellation & Paper Engine — {selected_name}")
+    agents, setup_signal, market_open = evaluate_8_agents(
+        sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc_df, st.session_state.kill_switch
+    )
+    update_paper_engine(selected_name, sel_q["ltp"], setup_signal, st.session_state.kill_switch)
+
+    sel_agent_title = st.selectbox("Inspect Agent:", [a["title"] for a in agents], index=1)
+    active_agent = next(a for a in agents if a["title"] == sel_agent_title)
+
+    ag_left, ag_right = st.columns([1.45, 1])
+    with ag_left:
+        render_agent_constellation(agents, active_agent["key"])
+        st.markdown(
+            f"""
+            <div class="agent-card">
+                <div style="font-size:17px;font-weight:700;color:{active_agent['color']};">
+                    {active_agent['title']} — <span style="color:#f8fafc;">{active_agent['role']}</span>
+                </div>
+                <div style="font-size:14px;color:#cbd5e1;margin-top:4px;">Status: <b>{active_agent['status']}</b></div>
+                <div style="font-size:14px;color:#f8fafc;margin-top:6px;">{active_agent['detail']}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with ag_right:
+        cap = st.session_state.paper_capital
+        pos = st.session_state.paper_pos
+        live_pnl = 0.0
+        if pos is not None and sel_q["ltp"] is not None:
+            pts = (sel_q["ltp"] - pos["entry"]) if pos["side"] == "BUY" else (pos["entry"] - sel_q["ltp"])
+            live_pnl = round(pts * pos["qty"], 2)
+
+        st.markdown(
+            f"""
+            <div class="agent-card">
+                <div style="font-size:13px;color:#94a3b8;font-weight:700;">PAPER ACCOUNT (VIRTUAL)</div>
+                <div style="font-size:24px;font-weight:800;color:#22c55e;margin-top:3px;">₹{cap:,.2f}</div>
+                <div style="font-size:14px;color:#cbd5e1;margin-top:4px;">Live Unrealized P&L: <b>₹{live_pnl:+,.2f}</b></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if pos is None:
+            st.markdown(
+                f"""
+                <div class="agent-card">
+                    <div style="font-size:15px;font-weight:700;color:#38bdf8;">Paper Trade Engine — STANDBY</div>
+                    <div style="font-size:14px;color:#cbd5e1;margin-top:6px;">
+                        कोई सक्रिय पेपर-ट्रेड नहीं है।<br>
+                        जब मार्केट सत्र खुला हो और असली SmartAPI सिग्नल (Trend + OI Buildup) कन्फर्म होगा, तभी ऑटो ट्रेड खुलेगा।
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f"""
+                <div class="agent-card">
+                    <div style="font-size:15px;font-weight:700;color:#22c55e;">ACTIVE PAPER TRADE ({pos['index']})</div>
+                    <div style="font-size:14px;color:#f8fafc;margin-top:6px;line-height:1.6;">
+                        <b>Setup:</b> {pos['setup']}<br>
+                        <b>Entry:</b> {pos['entry']} | <b>Qty:</b> {pos['qty']}<br>
+                        <b>SL / Trailing SL:</b> {pos['sl']} / {pos['tsl']}<br>
+                        <b>Target 1 / Target 2:</b> {pos['t1']} / {pos['t2']}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        if st.session_state.paper_history:
+            st.caption(f"Completed Paper Trades: {len(st.session_state.paper_history)}")
+
+    st.divider()
+
+    # 5. Option Chain (Original Live SmartAPI Table)
     exp_text = f" (Expiry: {expiry_label})" if expiry_label else ""
-    st.subheader(f"4. Option Chain — {selected_name}{exp_text}")
+    st.subheader(f"5. Option Chain — {selected_name}{exp_text}")
     if not selected_cfg["has_oc"]:
         st.info("Option chain not applicable for this index.")
     elif sel_q["ltp"] is None:
@@ -606,7 +1089,7 @@ def main():
 
     st.divider()
 
-    with st.expander("5. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
+    with st.expander("6. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
         query_kw = st.text_input("Search symbol or name in OpenAPIScripMaster", value="GIFT")
         if not scrip_df.empty and query_kw.strip():
             found_df = search_scrip_tokens(scrip_df, query_kw)
