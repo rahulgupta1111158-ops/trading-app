@@ -1,8 +1,22 @@
 from dataclasses import dataclass
+from datetime import datetime, timedelta, time
 import math
-from typing import Dict, List, Optional
+import os
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 import streamlit as st
 import streamlit.components.v1 as components
+
+try:
+    from SmartApi import SmartConnect
+    import pyotp
+    SMARTAPI_AVAILABLE = True
+except Exception:
+    SmartConnect = None
+    pyotp = None
+    SMARTAPI_AVAILABLE = False
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 @dataclass
@@ -15,74 +29,198 @@ class AgentNode:
     detail: str
 
 
-@dataclass
-class GapOutlook:
-    status: str
-    confidence_note: str
+def _get_secret(name: str) -> Optional[str]:
+    try:
+        if name in st.secrets and st.secrets[name]:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    val = os.getenv(name)
+    return val.strip() if val else None
 
 
-@dataclass
-class PaperTradeState:
-    trade_id: str
-    index_name: str
-    side: str
-    entry: float
-    sl: float
-    trailing_sl: float
-    target1: float
-    target2: float
-    pnl_pts: float
-    status: str
+@st.cache_resource(show_spinner=False)
+def init_smartapi_client() -> tuple[Optional[Any], str]:
+    """
+    st.secrets या Environment Variables से SmartAPI सेशन बनाता है।
+    कोई पासवर्ड/सीक्रेट कोड में नहीं लिखा जाता।
+    """
+    if not SMARTAPI_AVAILABLE:
+        return None, "SmartApi / pyotp package not installed"
+
+    api_key = _get_secret("SMARTAPI_KEY")
+    client_id = _get_secret("SMARTAPI_CLIENT_ID")
+    password = _get_secret("SMARTAPI_PASSWORD")
+    totp_secret = _get_secret("SMARTAPI_TOTP")
+
+    if not all([api_key, client_id, password, totp_secret]):
+        return None, "Missing secrets (SMARTAPI_KEY, SMARTAPI_CLIENT_ID, SMARTAPI_PASSWORD, SMARTAPI_TOTP)"
+
+    try:
+        totp_code = pyotp.TOTP(totp_secret).now()
+        client = SmartConnect(api_key=api_key)
+        session = client.generateSession(client_id, password, totp_code)
+        if not session or not session.get("status"):
+            msg = session.get("message") if isinstance(session, dict) else "Session failed"
+            return None, f"SmartAPI login failed: {msg}"
+        return client, "Connected"
+    except Exception as exc:
+        return None, f"SmartAPI error: {exc}"
 
 
-class GapAndGlobalRadarAgent:
-    def analyze(
-        self,
-        selected_index: str,
-        prev_close: Optional[float],
-        gift_nifty: Optional[float],
-        gift_prev_close: Optional[float],
-        dow_jones_chg_pct: Optional[float],
-    ) -> GapOutlook:
-        if gift_nifty is not None and gift_prev_close is not None and gift_prev_close > 0:
-            diff = round(gift_nifty - gift_prev_close, 2)
-            pct = (diff / gift_prev_close) * 100
-            dow_note = (
-                f" | Dow: {dow_jones_chg_pct:+.2f}%"
-                if dow_jones_chg_pct is not None
-                else " | Dow: N/A"
-            )
-            if pct >= 0.35:
-                return GapOutlook(
-                    status="LIKELY GAP UP",
-                    confidence_note=f"GIFT Nifty ({diff:+.2f} pts / {pct:+.2f}%){dow_note} — ऊपर खुलने की संभावना।",
-                )
-            if pct <= -0.35:
-                return GapOutlook(
-                    status="LIKELY GAP DOWN",
-                    confidence_note=f"GIFT Nifty ({diff:+.2f} pts / {pct:+.2f}%){dow_note} — नीचे खुलने की संभावना।",
-                )
-            return GapOutlook(
-                status="FLAT / NEUTRAL",
-                confidence_note=f"GIFT Nifty ({diff:+.2f} pts / {pct:+.2f}%){dow_note} — लगभग सपाट/रेंज में खुलने के संकेत।",
-            )
+def _extract_ltp_payload(resp: Optional[Dict[str, Any]]) -> Dict[str, Optional[float]]:
+    if not resp or not resp.get("status") or not isinstance(resp.get("data"), dict):
+        return {"ltp": None, "open": None, "high": None, "low": None, "close": None}
+    d = resp["data"]
+    return {
+        "ltp": float(d["ltp"]) if d.get("ltp") is not None else None,
+        "open": float(d["open"]) if d.get("open") is not None else None,
+        "high": float(d["high"]) if d.get("high") is not None else None,
+        "low": float(d["low"]) if d.get("low") is not None else None,
+        "close": float(d["close"]) if d.get("close") is not None else None,
+    }
 
-        if dow_jones_chg_pct is not None:
-            if dow_jones_chg_pct >= 0.60:
-                return GapOutlook(
-                    status="GAP UP WATCH (DOW CUE)",
-                    confidence_note=f"GIFT Nifty N/A | Dow {dow_jones_chg_pct:+.2f}% (सकारात्मक संकेत, अंतिम पुष्टि ओपनिंग पर)।",
-                )
-            if dow_jones_chg_pct <= -0.60:
-                return GapOutlook(
-                    status="GAP DOWN WATCH (DOW CUE)",
-                    confidence_note=f"GIFT Nifty N/A | Dow {dow_jones_chg_pct:+.2f}% (दबाव का संकेत, अंतिम पुष्टि ओपनिंग पर)।",
-                )
 
-        return GapOutlook(
-            status="DATA PENDING (N/A)",
-            confidence_note=f"{selected_index} (Prev Close: {prev_close}) — GIFT Nifty और Dow Jones फीड N/A है।",
+def _fetch_candles(
+    client: Any,
+    exchange: str,
+    symbol_token: str,
+    interval: str = "FIVE_MINUTE",
+    lookback_days: int = 3,
+) -> List[Dict[str, Any]]:
+    if not client or not symbol_token:
+        return []
+    now_ist = datetime.now(IST)
+    from_dt = (now_ist - timedelta(days=lookback_days)).strftime("%Y-%m-%d %H:%M")
+    to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
+    try:
+        resp = client.getCandleData(
+            {
+                "exchange": exchange,
+                "symboltoken": str(symbol_token),
+                "interval": interval,
+                "fromdate": from_dt,
+                "todate": to_dt,
+            }
         )
+        if not resp or not resp.get("status") or not isinstance(resp.get("data"), list):
+            return []
+        candles: List[Dict[str, Any]] = []
+        for row in resp["data"]:
+            if isinstance(row, (list, tuple)) and len(row) >= 6:
+                candles.append(
+                    {
+                        "timestamp": row[0],
+                        "open": float(row[1]),
+                        "high": float(row[2]),
+                        "low": float(row[3]),
+                        "close": float(row[4]),
+                        "volume": float(row[5]),
+                    }
+                )
+        return candles
+    except Exception:
+        return []
+
+
+def fetch_real_smartapi_snapshot(client: Optional[Any]) -> Dict[str, Any]:
+    """
+    असली SmartAPI से इंडेक्स और कैंडल डेटा लाता है।
+    यदि टोकन/सेशन उपलब्ध नहीं है तो None/Awaiting Feed लौटाता है (कोई सैंपल नंबर नहीं)।
+    """
+    # अपनी ज़रूरत के अनुसार Exchange और Symbol Tokens st.secrets या यहाँ सेट कर सकते हैं
+    default_tokens = {
+        "Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_NIFTY") or "99926000"},
+        "Bank Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_BANKNIFTY") or "99926009"},
+        "Sensex": {"exchange": "BSE", "token": _get_secret("TOKEN_SENSEX") or "99919000"},
+        "FinNifty": {"exchange": "NSE", "token": _get_secret("TOKEN_FINNIFTY") or "99926037"},
+        "Midcap Nifty": {"exchange": "NSE", "token": _get_secret("TOKEN_MIDCPNIFTY") or "99926074"},
+        "Bankex": {"exchange": "BSE", "token": _get_secret("TOKEN_BANKEX") or ""},
+    }
+
+    indices_out: Dict[str, Dict[str, Any]] = {}
+    candles_by_index: Dict[str, List[Dict[str, Any]]] = {}
+
+    for idx_name, cfg in default_tokens.items():
+        exch = cfg["exchange"]
+        tok = cfg["token"]
+        ltp = open_p = high_p = low_p = prev_close = chg_pct = None
+
+        if client and tok:
+            try:
+                resp = client.ltpData(exch, idx_name, str(tok))
+                parsed = _extract_ltp_payload(resp)
+                ltp = parsed["ltp"]
+                open_p = parsed["open"]
+                high_p = parsed["high"]
+                low_p = parsed["low"]
+                prev_close = parsed["close"]
+                if ltp is not None and prev_close and prev_close > 0:
+                    chg_pct = round(((ltp - prev_close) / prev_close) * 100, 2)
+            except Exception:
+                pass
+
+            candles_by_index[idx_name] = _fetch_candles(client, exch, str(tok), "FIVE_MINUTE", 2)
+        else:
+            candles_by_index[idx_name] = []
+
+        indices_out[idx_name] = {
+            "ltp": ltp,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "prev_close": prev_close,
+            "chg_pct": chg_pct,
+            "pcr": None,
+            "max_pain": None,
+            "s1": None,
+            "s2": None,
+            "r1": None,
+            "r2": None,
+        }
+
+    return {
+        "connected": bool(client is not None),
+        "indices": indices_out,
+        "candles_by_index": candles_by_index,
+        "global": {
+            "gift_nifty": None,
+            "gift_prev_close": None,
+            "dow_jones": None,
+            "dow_chg_pct": None,
+            "india_vix": None,
+        },
+    }
+
+
+def fmt_num(val: Optional[float], decimals: int = 2) -> str:
+    if val is None:
+        return "Awaiting Feed"
+    return f"{val:,.{decimals}f}"
+
+
+def detect_chart_pulse(candles: List[Dict[str, Any]], ltp: Optional[float], prev_close: Optional[float]) -> str:
+    if not candles or ltp is None:
+        return "Awaiting Candle Feed"
+    last = candles[-1]
+    o, h, l, c = last["open"], last["high"], last["low"], last["close"]
+    body = abs(c - o)
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+    pat = "Normal Candle"
+    if body > 0 and lower_wick >= body * 2.0 and upper_wick <= body * 0.4:
+        pat = "Hammer Watch"
+    elif body > 0 and upper_wick >= body * 2.0 and lower_wick <= body * 0.4:
+        pat = "Shooting Star Watch"
+
+    bias = "NEUTRAL"
+    if prev_close and prev_close > 0:
+        if ltp > prev_close:
+            bias = "UPSIDE vs Prev Close"
+        elif ltp < prev_close:
+            bias = "DOWNSIDE vs Prev Close"
+
+    return f"{bias} | Last 5m: {pat} (C: {c:,.2f})"
 
 
 def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str):
@@ -116,7 +254,7 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
       .wrap {{
         position: relative;
         width: 100%;
-        height: 415px;
+        height: 410px;
         border: 1px solid #1e293b;
         border-radius: 14px;
         overflow: hidden;
@@ -128,7 +266,7 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
         z-index: 2;
         font-size: 13px;
         color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.82);
+        background: rgba(15, 23, 42, 0.85);
         padding: 6px 10px;
         border-radius: 8px;
         border: 1px solid rgba(148, 163, 184, 0.25);
@@ -232,35 +370,38 @@ def render_agent_constellation_canvas(agents: List[AgentNode], selected_key: str
     </body>
     </html>
     """
-    components.html(html_code, height=430)
+    components.html(html_code, height=425)
 
 
 def main():
-    st.set_page_config(page_title="My AI Trading Brain", layout="wide")
+    st.set_page_config(page_title="My AI Trading Brain — SmartAPI Live", layout="wide")
 
     if "kill_switch" not in st.session_state:
         st.session_state.kill_switch = False
-    if "paper_balance" not in st.session_state:
-        st.session_state.paper_balance = 100000.0
-    if "paper_pnl" not in st.session_state:
-        st.session_state.paper_pnl = 0.0
 
     st.markdown(
         """
         <style>
           .stApp { background-color: #050811; color: #f8fafc; }
+          label, .stSelectbox label { color: #e2e8f0 !important; font-size: 14px !important; font-weight: 600 !important; }
+          div[data-baseweb="select"] > div {
+            background-color: #111827 !important;
+            color: #f8fafc !important;
+            border-color: #334155 !important;
+          }
+          div.stButton > button {
+            background-color: #7f1d1d !important;
+            color: #ffffff !important;
+            border: 1px solid #ef4444 !important;
+            font-size: 15px !important;
+            font-weight: 700 !important;
+            padding: 10px 14px !important;
+          }
           .panel-card {
             background: #0d1322;
             border: 1px solid #1e293b;
             border-radius: 14px;
             padding: 16px;
-            margin-bottom: 12px;
-          }
-          .kill-box {
-            background: #2a0c12;
-            border: 1px solid #991b1b;
-            border-radius: 14px;
-            padding: 15px;
             margin-bottom: 12px;
           }
           .idx-card {
@@ -270,23 +411,23 @@ def main():
             padding: 14px;
             margin-bottom: 10px;
           }
-          .idx-title { font-size: 15px; color: #94a3b8; font-weight: 700; }
-          .idx-val { font-size: 22px; color: #f8fafc; font-weight: 800; margin-top: 3px; }
-          .idx-sub { font-size: 14px; margin-top: 4px; }
-          div.stButton > button {
-            font-size: 15px !important;
-            font-weight: 700 !important;
-            padding: 10px 14px !important;
-            white-space: nowrap !important;
-          }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    # 1. हेडर और पूरा दिखाई देने वाला KILL बटन
+    client, conn_msg = init_smartapi_client()
+    snapshot = fetch_real_smartapi_snapshot(client)
+    indices_feed = snapshot["indices"]
+    candles_by_idx = snapshot["candles_by_index"]
+    global_feed = snapshot["global"]
+    has_live_data = bool(snapshot.get("connected"))
+
+    now_ist = datetime.now(IST)
+    market_open = (now_ist.weekday() < 5) and (time(9, 15) <= now_ist.time() <= time(15, 30))
+
     st.markdown("## 🧠 My AI Trading Brain")
-    st.caption("8 Specialized Agents • Paper Trading • All Indian Indices & Gap Radar")
+    st.caption(f"SmartAPI Status: {conn_msg} • Market Session: {'OPEN (09:15–15:30 IST)' if market_open else 'CLOSED'}")
 
     btn_label = "🛑 KILL / EMERGENCY STOP" if not st.session_state.kill_switch else "✅ RESUME SYSTEM"
     if st.button(btn_label, use_container_width=True):
@@ -296,36 +437,25 @@ def main():
     if st.session_state.kill_switch:
         st.error("EMERGENCY STOP ACTIVE: सभी नए पेपर-ट्रेड और ऑटो सिग्नल रोके गए हैं।")
 
-    # 2. सभी Indian Indices और Global/Gap डेटा
-    indices_feed: Dict[str, Dict] = {
-        "Nifty": {"ltp": 25607.20, "chg_pct": -1.07, "prev_close": 25884.50, "pcr": 0.71, "max_pain": 25700},
-        "Bank Nifty": {"ltp": 63040.90, "chg_pct": -0.78, "prev_close": 63535.30, "pcr": 0.84, "max_pain": 63200},
-        "Sensex": {"ltp": 83339.26, "chg_pct": -1.17, "prev_close": 84326.59, "pcr": 0.78, "max_pain": 83500},
-        "FinNifty": {"ltp": 28337.15, "chg_pct": -1.33, "prev_close": 28718.90, "pcr": 0.75, "max_pain": 28400},
-        "Midcap Nifty": {"ltp": 14360.25, "chg_pct": 0.14, "prev_close": 14340.60, "pcr": 0.92, "max_pain": 14350},
-        "Bankex": {"ltp": 71023.49, "chg_pct": -0.85, "prev_close": 71634.68, "pcr": 0.80, "max_pain": 71200},
-    }
-    global_feed: Dict[str, Optional[float]] = {
-        "gift_nifty": None,
-        "gift_prev_close": None,
-        "dow_jones": None,
-        "dow_chg_pct": None,
-        "india_vix": 16.55,
-    }
+    if not has_live_data:
+        st.warning(f"SmartAPI कनेक्शन सक्रिय नहीं है ({conn_msg})। कृपया Streamlit Secrets / Env में क्रेडेंशियल्स सेट करें—कोई सैंपल डेटा नहीं दिखाया जा रहा है।")
 
     selected_idx = st.selectbox("Select Active Index:", list(indices_feed.keys()), index=0)
     cur_info = indices_feed[selected_idx]
+    cur_candles = candles_by_idx.get(selected_idx, [])
+    pulse_text = detect_chart_pulse(cur_candles, cur_info.get("ltp"), cur_info.get("prev_close"))
 
-    # 3. 8 एजेंट्स नेटवर्क
+    agent_status_live = "AWAITING FEED" if not has_live_data else ("PAUSED" if st.session_state.kill_switch else "LIVE")
+
     agents: List[AgentNode] = [
-        AgentNode("session", "SessionGuard", "Market Hours & Filter", "ACTIVE", "#38bdf8", "09:15–15:30 IST सत्र और बाज़ार समय की जाँच।"),
-        AgentNode("chart", "ChartPulse", "Trend, Candles & Patterns", "ALERT", "#22c55e", f"{selected_idx}: 1D/15m/5m रुझान, कैंडल और चार्ट पैटर्न।"),
-        AgentNode("oc", "OptionChain", "Call/Put OI & Chg OI", "ACTIVE", "#a855f7", "स्ट्राइक-वाइज़ OI और बदलाव से ऑप्शन चेन झुकाव।"),
-        AgentNode("pcr", "PcrMaxPain", f"PCR ({cur_info['pcr']}) & Max Pain ({cur_info['max_pain']})", "CAUTION", "#f59e0b", "PCR और Max Pain के मुकाबले कीमत की स्थिति।"),
-        AgentNode("sr", "SupportResist", "S1/S2 & R1/R2 Zones", "ACTIVE", "#06b6d4", "प्रमुख सपोर्ट और रेजिस्टेंस ज़ोन की निगरानी।"),
-        AgentNode("breakout", "BreakoutWatch", "Breakout / Breakdown", "IDLE", "#60a5fa", "अहम स्तरों के ऊपर/नीचे कन्फर्म ब्रेकआउट/ब्रेकडाउन।"),
-        AgentNode("trap", "TrapHunter", "Fake-Move & Trap Filter", "ACTIVE", "#f43f5e", "कम वॉल्यूम या उलटने वाले फेक-ब्रेकआउट से बचाव।"),
-        AgentNode("risk", "RiskAndPaper", "Auto Paper + Target/TSL", "ACTIVE" if not st.session_state.kill_switch else "CAUTION", "#10b981", "वर्चुअल एंट्री, SL, Trailing SL, Target 1/2 और रिस्क गार्ड।"),
+        AgentNode("session", "SessionGuard", "Market Hours & Filter", "OPEN" if market_open else "CLOSED", "#38bdf8", f"IST समय: {now_ist.strftime('%H:%M:%S')} | {'बाज़ार खुला' if market_open else 'बाज़ार बंद'}।"),
+        AgentNode("chart", "ChartPulse", "Trend, Candles & Patterns", agent_status_live, "#22c55e", f"{selected_idx}: {pulse_text}"),
+        AgentNode("oc", "OptionChain", "Call/Put OI & Chg OI", agent_status_live, "#a855f7", "लाइव ऑप्शन चेन फीड से जुड़ने के लिए तैयार।"),
+        AgentNode("pcr", "PcrMaxPain", "PCR & Max Pain", agent_status_live, "#f59e0b", "लाइव PCR और Max Pain फीड की प्रतीक्षा।"),
+        AgentNode("sr", "SupportResist", "S1/S2 & R1/R2 Zones", agent_status_live, "#06b6d4", "लाइव सपोर्ट और रेजिस्टेंस स्तर।"),
+        AgentNode("breakout", "BreakoutWatch", "Breakout / Breakdown", agent_status_live, "#60a5fa", "लाइव ब्रेकआउट / ब्रेकडाउन निगरानी।"),
+        AgentNode("trap", "TrapHunter", "Fake-Move & Trap Filter", agent_status_live, "#f43f5e", "झूठी चाल और ट्रैप चेतावनी।"),
+        AgentNode("risk", "RiskAndPaper", "Auto Paper + Target/TSL", agent_status_live, "#10b981", "असली सिग्नल आने पर ही पेपर-ट्रेड, SL, Trailing SL और Target।"),
     ]
 
     selected_title = st.selectbox("Inspect Agent Detail:", [a.title for a in agents], index=1)
@@ -352,107 +482,40 @@ def main():
         st.markdown(
             f"""
             <div class="panel-card">
-                <div style="font-size:14px;color:#94a3b8;letter-spacing:0.6px;font-weight:700;">PAPER ACCOUNT (VIRTUAL)</div>
-                <div style="font-size:32px;font-weight:800;color:#22c55e;margin-top:4px;">
-                    ₹{st.session_state.paper_balance + st.session_state.paper_pnl:,.2f}
-                </div>
-                <div style="font-size:15px;color:#e2e8f0;margin-top:6px;">
-                    Live P&L: <b>{st.session_state.paper_pnl:+.2f} pts</b> • Mode: <b>Paper Only</b>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        st.markdown(
-            f"""
-            <div class="panel-card">
-                <div style="font-size:17px;font-weight:700;margin-bottom:6px;">{selected_idx} Snapshot</div>
-                <div style="font-size:15px;color:#e2e8f0;line-height:1.75;">
-                    <b>LTP:</b> {cur_info['ltp']:,.2f} &nbsp;|&nbsp; <b>Chg:</b> {cur_info['chg_pct']:+.2f}%<br>
-                    <b>Prev Close:</b> {cur_info['prev_close']:,.2f}<br>
-                    <b>PCR:</b> {cur_info['pcr']} &nbsp;|&nbsp; <b>Max Pain:</b> {cur_info['max_pain']}
+                <div style="font-size:14px;color:#94a3b8;font-weight:700;">{selected_idx} LIVE SNAPSHOT</div>
+                <div style="font-size:26px;font-weight:800;color:#f8fafc;margin-top:4px;">{fmt_num(cur_info.get("ltp"))}</div>
+                <div style="font-size:14px;color:#cbd5e1;margin-top:8px;line-height:1.7;">
+                    <b>Chg %:</b> {fmt_num(cur_info.get("chg_pct"))}% | <b>Prev Close:</b> {fmt_num(cur_info.get("prev_close"))}<br>
+                    <b>Candles Loaded:</b> {len(cur_candles)} (5m)
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        # वर्चुअल पेपर-ट्रेड स्थिति कार्ड
-        sample_trade = PaperTradeState(
-            trade_id="PT-READY",
-            index_name=selected_idx,
-            side="STANDBY / WAITING SIGNAL",
-            entry=cur_info["ltp"],
-            sl=round(cur_info["ltp"] - 25.0, 2),
-            trailing_sl=round(cur_info["ltp"] - 25.0, 2),
-            target1=round(cur_info["ltp"] + 35.0, 2),
-            target2=round(cur_info["ltp"] + 70.0, 2),
-            pnl_pts=0.0,
-            status="PAUSED BY KILL SWITCH" if st.session_state.kill_switch else "MONITORING LIVE SETUP",
-        )
-        st.markdown(
-            f"""
-            <div class="panel-card">
-                <div style="font-size:16px;font-weight:700;color:#38bdf8;">📄 Paper Trade Engine ({sample_trade.status})</div>
-                <div style="font-size:14px;color:#e2e8f0;margin-top:6px;line-height:1.7;">
-                    <b>Setup:</b> {sample_trade.side}<br>
-                    <b>Ref Entry:</b> {sample_trade.entry:,.2f} &nbsp;|&nbsp; <b>SL:</b> {sample_trade.sl:,.2f}<br>
-                    <b>Trailing SL:</b> {sample_trade.trailing_sl:,.2f} &nbsp;|&nbsp; <b>T1 / T2:</b> {sample_trade.target1:,.2f} / {sample_trade.target2:,.2f}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        st.markdown(
-            """
-            <div class="kill-box">
-                <div style="font-size:16px;font-weight:700;color:#fca5a5;">Risk Guard & Discipline</div>
-                <div style="font-size:14px;color:#fecaca;margin-top:6px;line-height:1.55;">
-                    बिना स्पष्ट नियम और ट्रैप जाँच के ट्रेड नहीं। हर पेपर-ट्रेड में SL, Trailing SL और Target लागू रहेगा।
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    # 4. सभी Indian Indices + GIFT Nifty / Dow Jones Gap Radar
-    st.markdown("### 🇮🇳 Indian Indices & Gap Up/Down Radar")
+    st.markdown("### 🇮🇳 Indian Indices")
     cols = st.columns(3)
     for i, (name, info) in enumerate(indices_feed.items()):
-        color = "#22c55e" if info["chg_pct"] > 0 else ("#ef4444" if info["chg_pct"] < 0 else "#94a3b8")
         with cols[i % 3]:
             st.markdown(
                 f"""
                 <div class="idx-card">
-                    <div class="idx-title">{name}</div>
-                    <div class="idx-val">{info['ltp']:,.2f}</div>
-                    <div class="idx-sub" style="color:{color};">
-                        <b>{info['chg_pct']:+.2f}%</b> <span style="color:#94a3b8;">| Prev: {info['prev_close']:,.2f}</span>
-                    </div>
+                    <div style="font-size:15px;color:#94a3b8;font-weight:700;">{name}</div>
+                    <div style="font-size:21px;color:#f8fafc;font-weight:800;margin-top:3px;">{fmt_num(info.get("ltp"))}</div>
+                    <div style="font-size:13px;color:#cbd5e1;margin-top:4px;">Prev: {fmt_num(info.get("prev_close"))}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-    gap_out = GapAndGlobalRadarAgent().analyze(
-        selected_index=selected_idx,
-        prev_close=cur_info["prev_close"],
-        gift_nifty=global_feed["gift_nifty"],
-        gift_prev_close=global_feed["gift_prev_close"],
-        dow_jones_chg_pct=global_feed["dow_chg_pct"],
-    )
-
     st.markdown(
         f"""
         <div class="idx-card" style="border-left:5px solid #38bdf8;margin-top:6px;">
-            <div style="font-size:17px;font-weight:700;color:#f8fafc;">
-                🌐 Global & Gap Radar — {gap_out.status}
-            </div>
-            <div style="font-size:15px;color:#e2e8f0;margin-top:6px;line-height:1.6;">
-                <b>GIFT Nifty:</b> N/A &nbsp;|&nbsp; <b>Dow Jones:</b> N/A &nbsp;|&nbsp; <b>India VIX:</b> {global_feed['india_vix']:.2f}<br>
-                <b>Assessment:</b> {gap_out.confidence_note}
+            <div style="font-size:17px;font-weight:700;color:#f8fafc;">🌐 Global & Gap Radar</div>
+            <div style="font-size:14px;color:#e2e8f0;margin-top:6px;line-height:1.6;">
+                <b>GIFT Nifty:</b> {fmt_num(global_feed.get("gift_nifty"))} |
+                <b>Dow Jones:</b> {fmt_num(global_feed.get("dow_jones"))} |
+                <b>India VIX:</b> {fmt_num(global_feed.get("india_vix"))}
             </div>
         </div>
         """,
