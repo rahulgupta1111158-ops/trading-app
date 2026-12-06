@@ -34,7 +34,15 @@ jobs:
           ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
           ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
-        run: python paper_worker.py
+        run: |
+          mkdir -p .streamlit
+          cat << 'EOF' > .streamlit/secrets.toml
+          ANGEL_API_KEY = "${ANGEL_API_KEY}"
+          ANGEL_CLIENT_CODE = "${ANGEL_CLIENT_CODE}"
+          ANGEL_MPIN = "${ANGEL_MPIN}"
+          ANGEL_TOTP_SECRET = "${ANGEL_TOTP_SECRET}"
+          EOF
+          python paper_worker.py
 
       - name: Save paper trade log back to repo
         run: |
