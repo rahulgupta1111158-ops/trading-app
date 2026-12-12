@@ -21,6 +21,7 @@ st.set_page_config(
 IST = ZoneInfo("Asia/Kolkata")
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 TRADE_LOG_FILE = "paper_trades_log.json"
+DEFAULT_STARTING_CAPITAL = 100000.0
 
 INDEX_CONFIG = [
     {
@@ -118,7 +119,8 @@ INDEX_CONFIG = [
 
 def load_trade_log():
     default_state = {
-        "capital": 100000.0,
+        "starting_capital": DEFAULT_STARTING_CAPITAL,
+        "capital": DEFAULT_STARTING_CAPITAL,
         "open_pos": None,
         "history": [],
         "last_oi": {},
@@ -130,10 +132,31 @@ def load_trade_log():
         with open(TRADE_LOG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
+            hist = data.get("history", [])
+            if not isinstance(hist, list):
+                hist = []
+            hist_pnl = round(sum(float(item.get("pnl", 0.0) or 0.0) for item in hist if isinstance(item, dict)), 2)
+            raw_start = data.get("starting_capital")
+            raw_cap = data.get("capital")
+
+            if raw_start is not None:
+                start_cap = float(raw_start)
+            elif raw_cap is not None:
+                # अगर पहले से capital अपडेट हो चुका है तो उसी के हिसाब से starting_capital जोड़ें
+                start_cap = DEFAULT_STARTING_CAPITAL
+            else:
+                start_cap = DEFAULT_STARTING_CAPITAL
+
+            if raw_cap is not None:
+                curr_cap = round(float(raw_cap), 2)
+            else:
+                curr_cap = round(start_cap + hist_pnl, 2)
+
             return {
-                "capital": float(data.get("capital", 100000.0)),
+                "starting_capital": round(start_cap, 2),
+                "capital": curr_cap,
                 "open_pos": data.get("open_pos"),
-                "history": data.get("history", []),
+                "history": hist,
                 "last_oi": data.get("last_oi", {}),
                 "updated_at": data.get("updated_at"),
             }
@@ -251,6 +274,144 @@ def get_prev_day_ohlc_cached(_status_key, exch, token):
     except Exception:
         pass
     return None, None
+
+
+@st.cache_data(ttl=60)
+def get_intraday_candles_cached(_status_key, exch, token):
+    smart_api, _ = get_smartapi_client()
+    if not smart_api or not token:
+        return []
+    try:
+        now = datetime.datetime.now(IST)
+        to_dt = now.strftime("%Y-%m-%d %H:%M")
+        from_dt = (now - datetime.timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
+        params = {
+            "exchange": exch,
+            "symboltoken": str(token),
+            "interval": "FIVE_MINUTE",
+            "fromdate": from_dt,
+            "todate": to_dt,
+        }
+        resp = smart_api.getCandleData(params)
+        raw = resp.get("data") if isinstance(resp, dict) else None
+        if not raw:
+            return []
+        parsed = []
+        for row in raw[-30:]:
+            if len(row) >= 5:
+                o_v = safe_float(row[1])
+                h_v = safe_float(row[2])
+                l_v = safe_float(row[3])
+                c_v = safe_float(row[4])
+                if None not in (o_v, h_v, l_v, c_v):
+                    parsed.append({
+                        "time": str(row[0])[11:16],
+                        "open": o_v,
+                        "high": h_v,
+                        "low": l_v,
+                        "close": c_v,
+                    })
+        return parsed
+    except Exception:
+        return []
+
+
+def render_candle_chart(candles, title_label):
+    if not candles:
+        st.info("इंट्राडे कैंडल डेटा अभी उपलब्ध नहीं है।")
+        return
+
+    c_json = json.dumps(candles)
+    html_chart = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        body {{ margin: 0; background: #090e1a; color: #f8fafc; font-family: system-ui, sans-serif; }}
+        .box {{ border: 1px solid #334155; border-radius: 12px; padding: 10px; background: #0b1120; }}
+        .top {{ font-size: 14px; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }}
+        canvas {{ width: 100%; height: 220px; display: block; }}
+      </style>
+    </head>
+    <body>
+      <div class="box">
+        <div class="top">{title_label} (5m Candles — Live SmartAPI)</div>
+        <canvas id="ch"></canvas>
+      </div>
+      <script>
+        const data = {c_json};
+        const canvas = document.getElementById("ch");
+        const ctx = canvas.getContext("2d");
+        function drawChart() {{
+          const rect = canvas.getBoundingClientRect();
+          canvas.width = rect.width;
+          canvas.height = rect.height;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          const highs = data.map(d => d.high);
+          const lows = data.map(d => d.low);
+          const maxP = Math.max(...highs);
+          const minP = Math.min(...lows);
+          const span = Math.max(maxP - minP, 1);
+
+          const padL = 8, padR = 56, padT = 14, padB = 22;
+          const w = canvas.width - padL - padR;
+          const h = canvas.height - padT - padB;
+          const yPos = p => padT + ((maxP - p) / span) * h;
+
+          ctx.strokeStyle = "#1e293b";
+          ctx.lineWidth = 1;
+          for (let g = 0; g <= 3; g++) {{
+            const gy = padT + (g / 3) * h;
+            ctx.beginPath();
+            ctx.moveTo(padL, gy);
+            ctx.lineTo(padL + w, gy);
+            ctx.stroke();
+            const priceLbl = (maxP - (g / 3) * span).toFixed(1);
+            ctx.fillStyle = "#e2e8f0";
+            ctx.font = "bold 11px sans-serif";
+            ctx.fillText(priceLbl, padL + w + 6, gy + 4);
+          }}
+
+          const stepX = w / Math.max(data.length, 1);
+          const bodyW = Math.max(4, Math.min(12, stepX * 0.6));
+
+          data.forEach((d, idx) => {{
+            const cx = padL + idx * stepX + stepX / 2;
+            const bull = d.close >= d.open;
+            const col = bull ? "#22c55e" : "#ef4444";
+
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(cx, yPos(d.high));
+            ctx.lineTo(cx, yPos(d.low));
+            ctx.stroke();
+
+            const yO = yPos(d.open);
+            const yC = yPos(d.close);
+            const topY = Math.min(yO, yC);
+            const bH = Math.max(2, Math.abs(yC - yO));
+
+            ctx.fillStyle = col;
+            ctx.fillRect(cx - bodyW / 2, topY, bodyW, bH);
+
+            if (idx % 5 === 0 || idx === data.length - 1) {{
+              ctx.fillStyle = "#cbd5e1";
+              ctx.font = "bold 10px sans-serif";
+              ctx.textAlign = "center";
+              ctx.fillText(d.time, cx, padT + h + 14);
+              ctx.textAlign = "left";
+            }}
+          }});
+        }}
+        drawChart();
+        window.addEventListener("resize", drawChart);
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_chart, height=255)
 
 
 def classify_buildup(price_chg_pct, oi_chg_val, oi_chg_pct):
@@ -544,7 +705,7 @@ def render_option_chain_html(oc_df: pd.DataFrame):
     clean_df = oc_df.fillna("N/A")
     headers = "".join(
         [
-            f"<th style='padding:6px 7px;border-bottom:1px solid #334155;color:#94a3b8;font-size:11px;text-align:right;'>{col}</th>"
+            f"<th style='padding:8px 8px;border-bottom:1px solid #475569;color:#f1f5f9;font-size:13px;font-weight:700;text-align:right;'>{col}</th>"
             for col in clean_df.columns
         ]
     )
@@ -560,15 +721,15 @@ def render_option_chain_html(oc_df: pd.DataFrame):
             else:
                 txt = str(val)
             is_strike = col == "Strike"
-            color = "#38bdf8" if is_strike else "#f8fafc"
-            weight = "700" if is_strike else "400"
+            color = "#38bdf8" if is_strike else "#ffffff"
+            weight = "800" if is_strike else "600"
             cells.append(
-                f"<td style='padding:6px 7px;border-bottom:1px solid #1e293b;color:{color};font-weight:{weight};font-size:11px;text-align:right;white-space:nowrap;'>{txt}</td>"
+                f"<td style='padding:8px 8px;border-bottom:1px solid #1e293b;color:{color};font-weight:{weight};font-size:13px;text-align:right;white-space:nowrap;'>{txt}</td>"
             )
         rows_html.append(f"<tr>{''.join(cells)}</tr>")
 
     html_table = f"""
-    <div style="overflow-x:auto;background:#0d1322;border:1px solid #1e293b;border-radius:12px;padding:8px;">
+    <div style="overflow-x:auto;background:#090e1a;border:1px solid #334155;border-radius:12px;padding:10px;">
       <table style="width:100%;border-collapse:collapse;">
         <thead><tr>{headers}</tr></thead>
         <tbody>{''.join(rows_html)}</tbody>
@@ -664,7 +825,6 @@ def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc
             bo_status = "WATCHING"
             bo_detail = f"High {day_high} और Low {day_low} के बीच।"
 
-    # TrapHunter: Chg OI 0 होने पर बेवजह WARN लगाकर ट्रेड नहीं रोकेगा
     if buildup_val in ("Price Move (Flat OI)", "Flat / Neutral", "Unwinding / Neutral"):
         trap_status = "INFO"
         trap_detail = f"{buildup_val} — OI बदलाव कम/शून्य होने पर भी प्राइस ट्रेंड के आधार पर ट्रेड अनुमत।"
@@ -689,10 +849,10 @@ def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc
         bear_ok = (trend_dir == "BEARISH") and (pcr_num is None or pcr_num <= 1.15)
         if bull_ok:
             setup_signal = "BUY CE / BULLISH"
-            hold_reason = "BULLISH सेटअप कन्फर्म।"
+            hold_reason = f"BULLISH सेटअप कन्फर्म ({chart_detail} | PCR {pcr_val} | {writing_val})."
         elif bear_ok:
             setup_signal = "BUY PE / BEARISH"
-            hold_reason = "BEARISH सेटअप कन्फर्म।"
+            hold_reason = f"BEARISH सेटअप कन्फर्म ({chart_detail} | PCR {pcr_val} | {writing_val})."
         else:
             hold_reason = f"वर्तमान रुझान ({trend_dir}) और PCR ({pcr_val}) पर सेटअप नहीं बना।"
 
@@ -704,7 +864,7 @@ def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc
         risk_detail = hold_reason
     else:
         risk_status = "SIGNAL"
-        risk_detail = f"असली सेटअप मिला: {setup_signal} @ {ltp}"
+        risk_detail = f"असली सेटअप मिला: {setup_signal} @ {ltp} — {hold_reason}"
 
     agents = [
         {"key": "session", "title": "SessionGuard", "role": "Market Hours", "status": sess_status, "color": "#38bdf8", "detail": sess_detail},
@@ -736,36 +896,12 @@ def render_agent_constellation(agents, selected_key):
     <!DOCTYPE html>
     <html>
     <head>
-    <style>
-      body {{
-        margin: 0;
-        background: radial-gradient(circle at 30% 25%, #111c36 0%, #060913 72%);
-        color: #f8fafc;
-        font-family: Inter, system-ui, -apple-system, sans-serif;
-        overflow: hidden;
-      }}
-      .wrap {{
-        position: relative;
-        width: 100%;
-        height: 390px;
-        border: 1px solid #1e293b;
-        border-radius: 14px;
-        overflow: hidden;
-      }}
-      .header {{
-        position: absolute;
-        top: 10px;
-        left: 12px;
-        z-index: 2;
-        font-size: 13px;
-        color: #e2e8f0;
-        background: rgba(15, 23, 42, 0.85);
-        padding: 6px 10px;
-        border-radius: 8px;
-        border: 1px solid rgba(148, 163, 184, 0.25);
-      }}
-      canvas {{ display: block; width: 100%; height: 100%; }}
-    </style>
+      <style>
+        body {{ margin: 0; background: radial-gradient(circle at 30% 25%, #111c36 0%, #060913 72%); color: #ffffff; font-family: Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }}
+        .wrap {{ position: relative; width: 100%; height: 390px; border: 1px solid #334155; border-radius: 14px; overflow: hidden; }}
+        .header {{ position: absolute; top: 10px; left: 12px; z-index: 2; font-size: 13px; color: #ffffff; background: rgba(15, 23, 42, 0.9); padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.35); }}
+        canvas {{ display: block; width: 100%; height: 100%; }}
+      </style>
     </head>
     <body>
       <div class="wrap">
@@ -776,7 +912,6 @@ def render_agent_constellation(agents, selected_key):
         const canvas = document.getElementById("c");
         const ctx = canvas.getContext("2d");
         const nodes = {nodes_js};
-
         function resize() {{
           const rect = canvas.parentElement.getBoundingClientRect();
           canvas.width = rect.width;
@@ -784,34 +919,24 @@ def render_agent_constellation(agents, selected_key):
         }}
         resize();
         window.addEventListener("resize", resize);
-
         let t = 0;
         function draw() {{
           t += 0.03;
           ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-          ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
+          ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
           for (let i = 0; i < 36; i++) {{
             const sx = ((i * 97 + t * 8) % canvas.width);
             const sy = ((i * 53) % canvas.height);
             ctx.beginPath();
-            ctx.arc(sx, sy, 1.3, 0, Math.PI * 2);
+            ctx.arc(sx, sy, 1.4, 0, Math.PI * 2);
             ctx.fill();
           }}
-
-          const coords = nodes.map(n => ({{
-            ...n,
-            px: n.x * canvas.width,
-            py: n.y * canvas.height
-          }}));
-
+          const coords = nodes.map(n => ({{ ...n, px: n.x * canvas.width, py: n.y * canvas.height }}));
           for (let i = 0; i < coords.length; i++) {{
             for (let j = i + 1; j < coords.length; j++) {{
               if ((i + j) % 2 === 0 || coords[i].selected || coords[j].selected) {{
-                ctx.strokeStyle = (coords[i].selected || coords[j].selected)
-                  ? "rgba(56, 189, 248, 0.48)"
-                  : "rgba(100, 116, 139, 0.18)";
-                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 1.8 : 1;
+                ctx.strokeStyle = (coords[i].selected || coords[j].selected) ? "rgba(56, 189, 248, 0.55)" : "rgba(148, 163, 184, 0.22)";
+                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 2 : 1.1;
                 ctx.beginPath();
                 ctx.moveTo(coords[i].px, coords[i].py);
                 ctx.lineTo(coords[j].px, coords[j].py);
@@ -819,12 +944,10 @@ def render_agent_constellation(agents, selected_key):
               }}
             }}
           }}
-
           coords.forEach((n, idx) => {{
             const pulse = 1 + 0.12 * Math.sin(t * 2.2 + idx);
             const baseR = n.selected ? 22 : 17;
             const r = baseR * pulse;
-
             const grad = ctx.createRadialGradient(n.px, n.py, 2, n.px, n.py, r * 2.1);
             grad.addColorStop(0, n.color + "AA");
             grad.addColorStop(1, n.color + "00");
@@ -832,30 +955,25 @@ def render_agent_constellation(agents, selected_key):
             ctx.beginPath();
             ctx.arc(n.px, n.py, r * 2.1, 0, Math.PI * 2);
             ctx.fill();
-
             ctx.fillStyle = n.color;
             ctx.beginPath();
             ctx.arc(n.px, n.py, r * 0.68, 0, Math.PI * 2);
             ctx.fill();
-
             if (n.selected) {{
               ctx.strokeStyle = "#ffffff";
-              ctx.lineWidth = 2.2;
+              ctx.lineWidth = 2.4;
               ctx.beginPath();
               ctx.arc(n.px, n.py, r * 0.92, 0, Math.PI * 2);
               ctx.stroke();
             }}
-
-            ctx.fillStyle = "#f8fafc";
-            ctx.font = "bold 12px sans-serif";
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "bold 12.5px sans-serif";
             ctx.textAlign = "center";
             ctx.fillText(n.title, n.px, n.py + r * 0.68 + 15);
-
-            ctx.fillStyle = "#cbd5e1";
-            ctx.font = "10px sans-serif";
+            ctx.fillStyle = "#e2e8f0";
+            ctx.font = "bold 10.5px sans-serif";
             ctx.fillText(n.status, n.px, n.py + r * 0.68 + 28);
           }});
-
           requestAnimationFrame(draw);
         }}
         draw();
@@ -866,8 +984,10 @@ def render_agent_constellation(agents, selected_key):
     components.html(html_code, height=405)
 
 
-def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
+def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch, trade_reason=""):
     state = load_trade_log()
+    if "starting_capital" not in state:
+        state["starting_capital"] = DEFAULT_STARTING_CAPITAL
     pos = state.get("open_pos")
     now_str = datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
@@ -875,7 +995,7 @@ def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
         exit_p = spot_ltp if spot_ltp is not None else pos["entry"]
         pnl_pts = (exit_p - pos["entry"]) if pos["side"] == "BUY" else (pos["entry"] - exit_p)
         pnl_val = round(pnl_pts * pos["qty"], 2)
-        state["capital"] = round(state["capital"] + pnl_val, 2)
+        state["capital"] = round(float(state["capital"]) + pnl_val, 2)
         state["history"].append({**pos, "exit": exit_p, "exit_time": now_str, "reason": "EMERGENCY KILL", "pnl": pnl_val})
         state["open_pos"] = None
         save_trade_log(state)
@@ -888,12 +1008,12 @@ def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
                 pos["tsl"] = max(pos["tsl"], round(pos["peak"] - pos["sl_pts"], 2))
             if spot_ltp <= pos["tsl"]:
                 pnl_val = round((spot_ltp - pos["entry"]) * pos["qty"], 2)
-                state["capital"] = round(state["capital"] + pnl_val, 2)
+                state["capital"] = round(float(state["capital"]) + pnl_val, 2)
                 state["history"].append({**pos, "exit": spot_ltp, "exit_time": now_str, "reason": "SL / TSL HIT", "pnl": pnl_val})
                 state["open_pos"] = None
             elif spot_ltp >= pos["t2"]:
                 pnl_val = round((spot_ltp - pos["entry"]) * pos["qty"], 2)
-                state["capital"] = round(state["capital"] + pnl_val, 2)
+                state["capital"] = round(float(state["capital"]) + pnl_val, 2)
                 state["history"].append({**pos, "exit": spot_ltp, "exit_time": now_str, "reason": "TARGET 2 HIT", "pnl": pnl_val})
                 state["open_pos"] = None
             else:
@@ -904,12 +1024,12 @@ def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
                 pos["tsl"] = min(pos["tsl"], round(pos["peak"] + pos["sl_pts"], 2))
             if spot_ltp >= pos["tsl"]:
                 pnl_val = round((pos["entry"] - spot_ltp) * pos["qty"], 2)
-                state["capital"] = round(state["capital"] + pnl_val, 2)
+                state["capital"] = round(float(state["capital"]) + pnl_val, 2)
                 state["history"].append({**pos, "exit": spot_ltp, "exit_time": now_str, "reason": "SL / TSL HIT", "pnl": pnl_val})
                 state["open_pos"] = None
             elif spot_ltp <= pos["t2"]:
                 pnl_val = round((pos["entry"] - spot_ltp) * pos["qty"], 2)
-                state["capital"] = round(state["capital"] + pnl_val, 2)
+                state["capital"] = round(float(state["capital"]) + pnl_val, 2)
                 state["history"].append({**pos, "exit": spot_ltp, "exit_time": now_str, "reason": "TARGET 2 HIT", "pnl": pnl_val})
                 state["open_pos"] = None
             else:
@@ -922,6 +1042,7 @@ def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
                 "index": selected_name,
                 "side": "BUY",
                 "setup": setup_signal,
+                "reason": trade_reason or f"BULLISH setup @ {spot_ltp}",
                 "entry_time": now_str,
                 "entry": spot_ltp,
                 "peak": spot_ltp,
@@ -937,6 +1058,7 @@ def sync_paper_engine(selected_name, spot_ltp, setup_signal, kill_switch):
                 "index": selected_name,
                 "side": "SELL",
                 "setup": setup_signal,
+                "reason": trade_reason or f"BEARISH setup @ {spot_ltp}",
                 "entry_time": now_str,
                 "entry": spot_ltp,
                 "peak": spot_ltp,
@@ -959,32 +1081,20 @@ def main():
     st.markdown(
         """
         <style>
-          .stApp { background-color: #050811; color: #f8fafc; }
-          label, .stSelectbox label { color: #e2e8f0 !important; font-weight: 600 !important; }
-          div[data-baseweb="select"] > div {
-            background-color: #111827 !important;
-            color: #f8fafc !important;
-            border-color: #334155 !important;
-          }
-          div.stButton > button:not([kind="primary"]) {
-            background-color: #1e293b !important;
-            color: #f8fafc !important;
-            border: 1px solid #475569 !important;
-          }
-          .agent-card, .full-metric-card {
-            background: #0d1322;
-            border: 1px solid #1e293b;
-            border-radius: 14px;
-            padding: 14px;
-            margin-bottom: 10px;
-          }
+          .stApp { background-color: #050811; color: #ffffff; }
+          h1, h2, h3, p, span, div, label, .stSelectbox label { color: #ffffff !important; }
+          [data-testid="stMetricLabel"] { color: #e2e8f0 !important; font-size: 14px !important; font-weight: 700 !important; }
+          [data-testid="stMetricValue"] { color: #ffffff !important; font-size: 22px !important; font-weight: 800 !important; }
+          [data-testid="stMetricDelta"] { font-size: 14px !important; font-weight: 700 !important; }
+          div[data-baseweb="select"] > div { background-color: #111827 !important; color: #ffffff !important; border-color: #475569 !important; }
+          div.stButton > button:not([kind="primary"]) { background-color: #1e293b !important; color: #ffffff !important; border: 1px solid #64748b !important; font-weight: 700 !important; }
+          .agent-card, .full-metric-card { background: #0b1120; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
     st.title("🧠 My AI Trading Brain")
-
     c_top1, c_top2, c_top3 = st.columns([2, 1, 1])
     with c_top1:
         smart_api, status_msg = get_smartapi_client()
@@ -1006,7 +1116,6 @@ def main():
         st.error("EMERGENCY STOP ACTIVE: सभी नए पेपर-ट्रेड और ऑटो सिग्नल बंद हैं।")
 
     st.divider()
-
     st.subheader("1. Market Indices")
     quotes = [get_index_quote(smart_api, cfg, status_msg) for cfg in INDEX_CONFIG]
     for row_start in range(0, len(quotes), 3):
@@ -1019,13 +1128,12 @@ def main():
                 st.caption(f"Prev Close: {fmt_val(q['prev_close'])}")
 
     st.divider()
-
     index_names = [c["name"] for c in INDEX_CONFIG]
     selected_name = st.selectbox("Select Index", index_names, index=0)
     selected_cfg = next(c for c in INDEX_CONFIG if c["name"] == selected_name)
     sel_q = next(q for q in quotes if q["name"] == selected_name)
 
-    st.subheader(f"2. Price Levels & Support / Resistance — {selected_name}")
+    st.subheader(f"2. Price Levels, Candles & Support / Resistance — {selected_name}")
     p1, p2, p3, p4, p5 = st.columns(5)
     p1.metric("LTP", fmt_val(sel_q["ltp"]))
     p2.metric("Prev Close", fmt_val(sel_q["prev_close"]))
@@ -1039,8 +1147,11 @@ def main():
     sr3.metric("Resistance 1 (R1)", sel_q["r1"])
     sr4.metric("Resistance 2 (R2)", sel_q["r2"])
 
-    st.divider()
+    if selected_cfg.get("token"):
+        candles_data = get_intraday_candles_cached(status_msg, selected_cfg["exch"], selected_cfg["token"])
+        render_candle_chart(candles_data, selected_name)
 
+    st.divider()
     scrip_df = load_scrip_master()
     oc_df = pd.DataFrame()
     expiry_label = None
@@ -1076,44 +1187,37 @@ def main():
             if total_call_oi > 0:
                 pcr_val = round(total_put_oi / total_call_oi, 2)
             max_pain_val = calculate_max_pain(oc_df)
-
             total_call_chg_oi = oc_df["Call Chg OI"].sum(skipna=True) if oc_df["Call Chg OI"].notna().any() else None
             total_put_chg_oi = oc_df["Put Chg OI"].sum(skipna=True) if oc_df["Put Chg OI"].notna().any() else None
             writing_val = classify_writing(total_call_chg_oi, total_put_chg_oi)
-
             net_oi_chg_val = None
             if total_call_chg_oi is not None or total_put_chg_oi is not None:
                 net_oi_chg_val = (total_call_chg_oi or 0.0) + (total_put_chg_oi or 0.0)
-
             net_oi_chg_pct = None
             prev_total_oi = (total_call_oi + total_put_oi) - (net_oi_chg_val or 0.0)
             if net_oi_chg_val is not None and prev_total_oi > 0:
                 net_oi_chg_pct = (net_oi_chg_val / prev_total_oi) * 100.0
-
             buildup_val = classify_buildup(sel_q["chg_pct"], net_oi_chg_val, net_oi_chg_pct)
 
     st.subheader(f"3. PCR, Max Pain, Call/Put Writing & Buildup — {selected_name}")
     d1, d2 = st.columns(2)
     d1.metric("PCR", str(pcr_val))
     d2.metric("Max Pain", str(max_pain_val))
-
     w1, w2 = st.columns(2)
     w1.markdown(
-        f'<div class="full-metric-card"><div style="color:#94a3b8;font-size:12px;">Writing</div>'
-        f'<div style="color:#f8fafc;font-size:15px;font-weight:700;margin-top:4px;">{writing_val}</div></div>',
+        f'<div class="full-metric-card"><div style="color:#e2e8f0;font-size:13px;font-weight:700;">Writing</div>'
+        f'<div style="color:#ffffff;font-size:18px;font-weight:800;margin-top:4px;">{writing_val}</div></div>',
         unsafe_allow_html=True,
     )
     w2.markdown(
-        f'<div class="full-metric-card"><div style="color:#94a3b8;font-size:12px;">Buildup</div>'
-        f'<div style="color:#f8fafc;font-size:15px;font-weight:700;margin-top:4px;">{buildup_val}</div></div>',
+        f'<div class="full-metric-card"><div style="color:#e2e8f0;font-size:13px;font-weight:700;">Buildup</div>'
+        f'<div style="color:#ffffff;font-size:18px;font-weight:800;margin-top:4px;">{buildup_val}</div></div>',
         unsafe_allow_html=True,
     )
 
     st.divider()
-
     st.subheader(f"4. AI Agent Constellation & Paper Engine — {selected_name}")
     allow_after_hours = st.checkbox("बाज़ार बंद होने पर भी लाइव डेटा से पेपर-ट्रेड टेस्ट अनुमति दें", value=False)
-
     agents, setup_signal, hold_reason = evaluate_8_agents(
         sel_q,
         pcr_val,
@@ -1124,8 +1228,17 @@ def main():
         st.session_state.kill_switch,
         allow_after_hours=allow_after_hours,
     )
-
-    state = sync_paper_engine(selected_name, sel_q["ltp"], setup_signal, st.session_state.kill_switch)
+    live_reason = (
+        f"LTP {sel_q['ltp']} (Open {sel_q['open']}, PrevClose {sel_q['prev_close']}) | "
+        f"PCR {pcr_val} | MaxPain {max_pain_val} | {writing_val} | {buildup_val} | S1 {sel_q['s1']} / R1 {sel_q['r1']}"
+    )
+    state = sync_paper_engine(
+        selected_name,
+        sel_q["ltp"],
+        setup_signal,
+        st.session_state.kill_switch,
+        trade_reason=live_reason,
+    )
     state["last_oi"] = persistent_oi_map
     save_trade_log(state)
 
@@ -1138,31 +1251,42 @@ def main():
         st.markdown(
             f"""
             <div class="agent-card">
-                <div style="font-size:17px;font-weight:700;color:{active_agent['color']};">
-                    {active_agent['title']} — <span style="color:#f8fafc;">{active_agent['role']}</span>
-                </div>
-                <div style="font-size:14px;color:#cbd5e1;margin-top:4px;">Status: <b>{active_agent['status']}</b></div>
-                <div style="font-size:14px;color:#f8fafc;margin-top:6px;">{active_agent['detail']}</div>
+              <div style="font-size:18px;font-weight:800;color:{active_agent['color']};">
+                {active_agent['title']} — <span style="color:#ffffff;">{active_agent['role']}</span>
+              </div>
+              <div style="font-size:15px;color:#f1f5f9;margin-top:4px;">Status: <b>{active_agent['status']}</b></div>
+              <div style="font-size:15px;color:#ffffff;margin-top:6px;">{active_agent['detail']}</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
     with ag_right:
-        cap = state["capital"]
-        pos = state["open_pos"]
+        cap = float(state.get("capital", DEFAULT_STARTING_CAPITAL))
+        start_cap = float(state.get("starting_capital", DEFAULT_STARTING_CAPITAL))
+        realized_pnl = round(cap - start_cap, 2)
+        pos = state.get("open_pos")
         live_pnl = 0.0
         if pos is not None and sel_q["ltp"] is not None:
             pts = (sel_q["ltp"] - pos["entry"]) if pos["side"] == "BUY" else (pos["entry"] - sel_q["ltp"])
             live_pnl = round(pts * pos["qty"], 2)
 
+        cap_color = "#22c55e" if cap >= start_cap else "#ef4444"
+        realized_color = "#22c55e" if realized_pnl >= 0 else "#ef4444"
+        live_color = "#22c55e" if live_pnl >= 0 else "#ef4444"
+
         st.markdown(
             f"""
             <div class="agent-card">
-                <div style="font-size:13px;color:#94a3b8;font-weight:700;">PAPER ACCOUNT (REAL SMARTAPI ENGINE)</div>
-                <div style="font-size:24px;font-weight:800;color:#22c55e;margin-top:3px;">₹{cap:,.2f}</div>
-                <div style="font-size:14px;color:#cbd5e1;margin-top:4px;">Live Unrealized P&L: <b>₹{live_pnl:+,.2f}</b></div>
-                <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Last Sync: {state.get('updated_at') or 'N/A'}</div>
+              <div style="font-size:13px;color:#e2e8f0;font-weight:800;">PAPER ACCOUNT (PERSISTENT ENGINE)</div>
+              <div style="font-size:28px;font-weight:900;color:{cap_color};margin-top:4px;">₹{cap:,.2f}</div>
+              <div style="font-size:15px;color:#ffffff;margin-top:6px;">
+                Net Realized P&amp;L: <b style="color:{realized_color};">₹{realized_pnl:+,.2f}</b> (Base ₹{start_cap:,.0f})
+              </div>
+              <div style="font-size:15px;color:#ffffff;margin-top:4px;">
+                Live Unrealized P&amp;L: <b style="color:{live_color};">₹{live_pnl:+,.2f}</b>
+              </div>
+              <div style="font-size:12px;color:#cbd5e1;margin-top:6px;">Last Sync: {state.get('updated_at') or 'N/A'}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1172,11 +1296,11 @@ def main():
             st.markdown(
                 f"""
                 <div class="agent-card">
-                    <div style="font-size:15px;font-weight:700;color:#38bdf8;">Paper Trade Engine — STANDBY</div>
-                    <div style="font-size:14px;color:#cbd5e1;margin-top:6px;">
-                        कोई खुला पेपर-ट्रेड नहीं है।<br>
-                        <b>स्थिति:</b> {hold_reason}
-                    </div>
+                  <div style="font-size:16px;font-weight:800;color:#38bdf8;">Paper Trade Engine — STANDBY</div>
+                  <div style="font-size:14px;color:#ffffff;margin-top:6px;line-height:1.5;">
+                    कोई खुला पेपर-ट्रेड नहीं है।<br>
+                    <b>स्थिति:</b> {hold_reason}
+                  </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1185,24 +1309,24 @@ def main():
             st.markdown(
                 f"""
                 <div class="agent-card">
-                    <div style="font-size:15px;font-weight:700;color:#22c55e;">ACTIVE PAPER TRADE ({pos['index']})</div>
-                    <div style="font-size:14px;color:#f8fafc;margin-top:6px;line-height:1.6;">
-                        <b>Setup:</b> {pos['setup']}<br>
-                        <b>Entry:</b> {pos['entry']} ({pos.get('entry_time', '')})<br>
-                        <b>SL / Trailing SL:</b> {pos['sl']} / {pos['tsl']}<br>
-                        <b>Target 1 / Target 2:</b> {pos['t1']} / {pos['t2']}
-                    </div>
+                  <div style="font-size:16px;font-weight:800;color:#22c55e;">ACTIVE PAPER TRADE ({pos['index']})</div>
+                  <div style="font-size:14px;color:#ffffff;margin-top:6px;line-height:1.6;">
+                    <b>Setup:</b> {pos['setup']}<br>
+                    <b>Entry:</b> {pos['entry']} ({pos.get('entry_time', '')})<br>
+                    <b>SL / Trailing SL:</b> {pos['sl']} / {pos['tsl']}<br>
+                    <b>Target 1 / Target 2:</b> {pos['t1']} / {pos['t2']}<br>
+                    <b>ट्रेड लेने की वजह:</b> {pos.get('reason', 'N/A')}
+                  </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-        if state["history"]:
-            st.markdown("**Paper Trade History (Saved Log):**")
-            st.dataframe(pd.DataFrame(state["history"]), use_container_width=True, hide_index=True)
+    if state["history"]:
+        st.markdown("**Paper Trade History (Saved Log):**")
+        st.dataframe(pd.DataFrame(state["history"]), use_container_width=True, hide_index=True)
 
     st.divider()
-
     exp_text = f" (Expiry: {expiry_label})" if expiry_label else ""
     st.subheader(f"5. Option Chain — {selected_name}{exp_text}")
     if not selected_cfg["has_oc"]:
@@ -1213,7 +1337,6 @@ def main():
         render_option_chain_html(oc_df)
 
     st.divider()
-
     with st.expander("6. Scrip Master Symbol / Token Lookup (Check GIFT Nifty / Dow Jones)"):
         query_kw = st.text_input("Search symbol or name in OpenAPIScripMaster", value="GIFT")
         if not scrip_df.empty and query_kw.strip():
