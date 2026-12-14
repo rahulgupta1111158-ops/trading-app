@@ -139,18 +139,8 @@ def load_trade_log():
             raw_start = data.get("starting_capital")
             raw_cap = data.get("capital")
 
-            if raw_start is not None:
-                start_cap = float(raw_start)
-            elif raw_cap is not None:
-                # अगर पहले से capital अपडेट हो चुका है तो उसी के हिसाब से starting_capital जोड़ें
-                start_cap = DEFAULT_STARTING_CAPITAL
-            else:
-                start_cap = DEFAULT_STARTING_CAPITAL
-
-            if raw_cap is not None:
-                curr_cap = round(float(raw_cap), 2)
-            else:
-                curr_cap = round(start_cap + hist_pnl, 2)
+            start_cap = float(raw_start) if raw_start is not None else DEFAULT_STARTING_CAPITAL
+            curr_cap = round(float(raw_cap), 2) if raw_cap is not None else round(start_cap + hist_pnl, 2)
 
             return {
                 "starting_capital": round(start_cap, 2),
@@ -297,7 +287,7 @@ def get_intraday_candles_cached(_status_key, exch, token):
         if not raw:
             return []
         parsed = []
-        for row in raw[-30:]:
+        for row in raw[-32:]:
             if len(row) >= 5:
                 o_v = safe_float(row[1])
                 h_v = safe_float(row[2])
@@ -316,65 +306,131 @@ def get_intraday_candles_cached(_status_key, exch, token):
         return []
 
 
-def render_candle_chart(candles, title_label):
+def render_candle_chart(candles, title_label, sel_q):
     if not candles:
         st.info("इंट्राडे कैंडल डेटा अभी उपलब्ध नहीं है।")
         return
 
     c_json = json.dumps(candles)
+    levels_payload = {
+        "r2": sel_q.get("r2_num"),
+        "r1": sel_q.get("r1_num"),
+        "s1": sel_q.get("s1_num"),
+        "s2": sel_q.get("s2_num"),
+        "ltp": sel_q.get("ltp"),
+    }
+    l_json = json.dumps(levels_payload)
+
     html_chart = f"""
     <!DOCTYPE html>
     <html>
     <head>
       <style>
-        body {{ margin: 0; background: #090e1a; color: #f8fafc; font-family: system-ui, sans-serif; }}
-        .box {{ border: 1px solid #334155; border-radius: 12px; padding: 10px; background: #0b1120; }}
-        .top {{ font-size: 14px; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }}
-        canvas {{ width: 100%; height: 220px; display: block; }}
+        body {{ margin: 0; background: #070b14; color: #ffffff; font-family: system-ui, -apple-system, sans-serif; }}
+        .box {{ border: 1.5px solid #475569; border-radius: 12px; padding: 10px; background: #0a0f1d; }}
+        .top {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 8px; }}
+        .title {{ font-size: 15px; font-weight: 800; color: #ffffff; }}
+        .legend {{ display: flex; flex-wrap: wrap; gap: 8px; font-size: 11.5px; font-weight: 800; }}
+        .tag-r2 {{ color: #fb7185; }}
+        .tag-r1 {{ color: #fb923c; }}
+        .tag-s1 {{ color: #34d399; }}
+        .tag-s2 {{ color: #38bdf8; }}
+        canvas {{ width: 100%; height: 270px; display: block; }}
       </style>
     </head>
     <body>
       <div class="box">
-        <div class="top">{title_label} (5m Candles — Live SmartAPI)</div>
+        <div class="top">
+          <div class="title">{title_label} (5m Candles + S1/S2 &amp; R1/R2 Lines)</div>
+          <div class="legend">
+            <span class="tag-r2">━ R2: {sel_q.get("r2")}</span>
+            <span class="tag-r1">━ R1: {sel_q.get("r1")}</span>
+            <span class="tag-s1">━ S1: {sel_q.get("s1")}</span>
+            <span class="tag-s2">━ S2: {sel_q.get("s2")}</span>
+          </div>
+        </div>
         <canvas id="ch"></canvas>
       </div>
       <script>
         const data = {c_json};
+        const lv = {l_json};
         const canvas = document.getElementById("ch");
         const ctx = canvas.getContext("2d");
+
         function drawChart() {{
           const rect = canvas.getBoundingClientRect();
           canvas.width = rect.width;
           canvas.height = rect.height;
           ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-          const highs = data.map(d => d.high);
-          const lows = data.map(d => d.low);
-          const maxP = Math.max(...highs);
-          const minP = Math.min(...lows);
+          const allPrices = [];
+          data.forEach(d => {{ allPrices.push(d.high, d.low); }});
+          [lv.r2, lv.r1, lv.s1, lv.s2, lv.ltp].forEach(v => {{
+            if (typeof v === "number" && !isNaN(v)) allPrices.push(v);
+          }});
+
+          const rawMax = Math.max(...allPrices);
+          const rawMin = Math.min(...allPrices);
+          const padVal = Math.max((rawMax - rawMin) * 0.06, 8);
+          const maxP = rawMax + padVal;
+          const minP = rawMin - padVal;
           const span = Math.max(maxP - minP, 1);
 
-          const padL = 8, padR = 56, padT = 14, padB = 22;
+          const padL = 8, padR = 76, padT = 14, padB = 24;
           const w = canvas.width - padL - padR;
           const h = canvas.height - padT - padB;
           const yPos = p => padT + ((maxP - p) / span) * h;
 
+          // हल्की बैकग्राउंड ग्रिड
           ctx.strokeStyle = "#1e293b";
           ctx.lineWidth = 1;
-          for (let g = 0; g <= 3; g++) {{
-            const gy = padT + (g / 3) * h;
+          for (let g = 0; g <= 4; g++) {{
+            const gy = padT + (g / 4) * h;
             ctx.beginPath();
             ctx.moveTo(padL, gy);
             ctx.lineTo(padL + w, gy);
             ctx.stroke();
-            const priceLbl = (maxP - (g / 3) * span).toFixed(1);
-            ctx.fillStyle = "#e2e8f0";
-            ctx.font = "bold 11px sans-serif";
+            const priceLbl = (maxP - (g / 4) * span).toFixed(1);
+            ctx.fillStyle = "#f1f5f9";
+            ctx.font = "bold 11.5px sans-serif";
             ctx.fillText(priceLbl, padL + w + 6, gy + 4);
           }}
 
+          // Support और Resistance की चारों सीधी रेखाएँ (S1, S2, R1, R2)
+          const levelLines = [
+            {{ key: "R2", val: lv.r2, color: "#fb7185", dash: [] }},
+            {{ key: "R1", val: lv.r1, color: "#fb923c", dash: [6, 3] }},
+            {{ key: "S1", val: lv.s1, color: "#34d399", dash: [6, 3] }},
+            {{ key: "S2", val: lv.s2, color: "#38bdf8", dash: [] }},
+          ];
+
+          levelLines.forEach(item => {{
+            if (typeof item.val === "number" && !isNaN(item.val)) {{
+              const ly = yPos(item.val);
+              ctx.save();
+              ctx.strokeStyle = item.color;
+              ctx.lineWidth = 2;
+              ctx.setLineDash(item.dash);
+              ctx.beginPath();
+              ctx.moveTo(padL, ly);
+              ctx.lineTo(padL + w, ly);
+              ctx.stroke();
+              ctx.restore();
+
+              // बाईं तरफ़ लेबल बैज (R2 / R1 / S1 / S2)
+              const tagTxt = item.key + " " + item.val.toFixed(1);
+              ctx.font = "bold 11px sans-serif";
+              const tw = ctx.measureText(tagTxt).width + 8;
+              ctx.fillStyle = item.color;
+              ctx.fillRect(padL + 4, ly - 15, tw, 15);
+              ctx.fillStyle = "#050811";
+              ctx.fillText(tagTxt, padL + 8, ly - 4);
+            }}
+          }});
+
+          // कैंडलस्टिक बनाना
           const stepX = w / Math.max(data.length, 1);
-          const bodyW = Math.max(4, Math.min(12, stepX * 0.6));
+          const bodyW = Math.max(5, Math.min(13, stepX * 0.62));
 
           data.forEach((d, idx) => {{
             const cx = padL + idx * stepX + stepX / 2;
@@ -382,7 +438,7 @@ def render_candle_chart(candles, title_label):
             const col = bull ? "#22c55e" : "#ef4444";
 
             ctx.strokeStyle = col;
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = 1.8;
             ctx.beginPath();
             ctx.moveTo(cx, yPos(d.high));
             ctx.lineTo(cx, yPos(d.low));
@@ -391,19 +447,39 @@ def render_candle_chart(candles, title_label):
             const yO = yPos(d.open);
             const yC = yPos(d.close);
             const topY = Math.min(yO, yC);
-            const bH = Math.max(2, Math.abs(yC - yO));
+            const bH = Math.max(2.5, Math.abs(yC - yO));
 
             ctx.fillStyle = col;
             ctx.fillRect(cx - bodyW / 2, topY, bodyW, bH);
 
             if (idx % 5 === 0 || idx === data.length - 1) {{
-              ctx.fillStyle = "#cbd5e1";
-              ctx.font = "bold 10px sans-serif";
+              ctx.fillStyle = "#ffffff";
+              ctx.font = "bold 11px sans-serif";
               ctx.textAlign = "center";
-              ctx.fillText(d.time, cx, padT + h + 14);
+              ctx.fillText(d.time, cx, padT + h + 16);
               ctx.textAlign = "left";
             }}
           }});
+
+          // लाइव LTP की चमकीली पीली लाइन
+          if (typeof lv.ltp === "number" && !isNaN(lv.ltp)) {{
+            const yLtp = yPos(lv.ltp);
+            ctx.save();
+            ctx.strokeStyle = "#facc15";
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(padL, yLtp);
+            ctx.lineTo(padL + w, yLtp);
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.fillStyle = "#facc15";
+            ctx.fillRect(padL + w + 2, yLtp - 9, 72, 18);
+            ctx.fillStyle = "#050811";
+            ctx.font = "bold 11.5px sans-serif";
+            ctx.fillText(lv.ltp.toFixed(1), padL + w + 6, yLtp + 4);
+          }}
         }}
         drawChart();
         window.addEventListener("resize", drawChart);
@@ -411,7 +487,7 @@ def render_candle_chart(candles, title_label):
     </body>
     </html>
     """
-    components.html(html_chart, height=255)
+    components.html(html_chart, height=318)
 
 
 def classify_buildup(price_chg_pct, oi_chg_val, oi_chg_pct):
@@ -705,7 +781,7 @@ def render_option_chain_html(oc_df: pd.DataFrame):
     clean_df = oc_df.fillna("N/A")
     headers = "".join(
         [
-            f"<th style='padding:8px 8px;border-bottom:1px solid #475569;color:#f1f5f9;font-size:13px;font-weight:700;text-align:right;'>{col}</th>"
+            f"<th style='padding:9px 8px;border-bottom:1.5px solid #64748b;color:#ffffff;font-size:13.5px;font-weight:800;text-align:right;'>{col}</th>"
             for col in clean_df.columns
         ]
     )
@@ -722,14 +798,14 @@ def render_option_chain_html(oc_df: pd.DataFrame):
                 txt = str(val)
             is_strike = col == "Strike"
             color = "#38bdf8" if is_strike else "#ffffff"
-            weight = "800" if is_strike else "600"
+            weight = "800" if is_strike else "700"
             cells.append(
-                f"<td style='padding:8px 8px;border-bottom:1px solid #1e293b;color:{color};font-weight:{weight};font-size:13px;text-align:right;white-space:nowrap;'>{txt}</td>"
+                f"<td style='padding:8px 8px;border-bottom:1px solid #1e293b;color:{color};font-weight:{weight};font-size:13.5px;text-align:right;white-space:nowrap;'>{txt}</td>"
             )
         rows_html.append(f"<tr>{''.join(cells)}</tr>")
 
     html_table = f"""
-    <div style="overflow-x:auto;background:#090e1a;border:1px solid #334155;border-radius:12px;padding:10px;">
+    <div style="overflow-x:auto;background:#080d19;border:1.5px solid #475569;border-radius:12px;padding:10px;">
       <table style="width:100%;border-collapse:collapse;">
         <thead><tr>{headers}</tr></thead>
         <tbody>{''.join(rows_html)}</tbody>
@@ -756,7 +832,9 @@ def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc
     day_high = sel_q.get("day_high")
     day_low = sel_q.get("day_low")
     s1 = sel_q.get("s1_num")
+    s2 = sel_q.get("s2_num")
     r1 = sel_q.get("r1_num")
+    r2 = sel_q.get("r2_num")
 
     sess_status = "OPEN" if market_open else ("OVERRIDE" if allow_after_hours else "CLOSED")
     sess_detail = f"IST {now_ist.strftime('%H:%M:%S')} — {'लाइव मार्केट सत्र सक्रिय' if market_open else ('आफ्टर-आवर्स टेस्ट मोड सक्रिय' if allow_after_hours else 'बाज़ार बंद')}"
@@ -804,26 +882,30 @@ def evaluate_8_agents(sel_q, pcr_val, max_pain_val, writing_val, buildup_val, oc
 
     if ltp is None or s1 is None or r1 is None:
         sr_status = "N/A"
-        sr_detail = "S1/R1 स्तर उपलब्ध नहीं।"
+        sr_detail = "S1/S2/R1/R2 स्तर उपलब्ध नहीं।"
     else:
-        dist_r1 = round(r1 - ltp, 2)
-        dist_s1 = round(ltp - s1, 2)
         sr_status = "ACTIVE"
-        sr_detail = f"S1: {sel_q['s1']} (दूरी {dist_s1} pts) | R1: {sel_q['r1']} (दूरी {dist_r1} pts)"
+        sr_detail = f"S1: {sel_q['s1']} | S2: {sel_q['s2']} | R1: {sel_q['r1']} | R2: {sel_q['r2']}"
 
     if ltp is None or day_high is None or day_low is None:
         bo_status = "IDLE"
         bo_detail = "ब्रेकआउट निगरानी प्रतीक्षा में।"
     else:
-        if r1 is not None and ltp >= r1:
-            bo_status = "BREAKOUT"
+        if r2 is not None and ltp >= r2:
+            bo_status = "R2 BREAKOUT"
+            bo_detail = f"R2 ({sel_q['r2']}) के ऊपर मजबूत ब्रेकआउट!"
+        elif r1 is not None and ltp >= r1:
+            bo_status = "R1 BREAKOUT"
             bo_detail = f"R1 ({sel_q['r1']}) के ऊपर ब्रेकआउट!"
+        elif s2 is not None and ltp <= s2:
+            bo_status = "S2 BREAKDOWN"
+            bo_detail = f"S2 ({sel_q['s2']}) के नीचे मजबूत ब्रेकडाउन!"
         elif s1 is not None and ltp <= s1:
-            bo_status = "BREAKDOWN"
+            bo_status = "S1 BREAKDOWN"
             bo_detail = f"S1 ({sel_q['s1']}) के नीचे ब्रेकडाउन!"
         else:
             bo_status = "WATCHING"
-            bo_detail = f"High {day_high} और Low {day_low} के बीच।"
+            bo_detail = f"S1 ({sel_q['s1']}) और R1 ({sel_q['r1']}) के बीच।"
 
     if buildup_val in ("Price Move (Flat OI)", "Flat / Neutral", "Unwinding / Neutral"):
         trap_status = "INFO"
@@ -898,8 +980,8 @@ def render_agent_constellation(agents, selected_key):
     <head>
       <style>
         body {{ margin: 0; background: radial-gradient(circle at 30% 25%, #111c36 0%, #060913 72%); color: #ffffff; font-family: Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }}
-        .wrap {{ position: relative; width: 100%; height: 390px; border: 1px solid #334155; border-radius: 14px; overflow: hidden; }}
-        .header {{ position: absolute; top: 10px; left: 12px; z-index: 2; font-size: 13px; color: #ffffff; background: rgba(15, 23, 42, 0.9); padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.35); }}
+        .wrap {{ position: relative; width: 100%; height: 390px; border: 1.5px solid #475569; border-radius: 14px; overflow: hidden; }}
+        .header {{ position: absolute; top: 10px; left: 12px; z-index: 2; font-size: 13.5px; font-weight: 800; color: #ffffff; background: rgba(15, 23, 42, 0.92); padding: 6px 10px; border-radius: 8px; border: 1px solid #64748b; }}
         canvas {{ display: block; width: 100%; height: 100%; }}
       </style>
     </head>
@@ -923,20 +1005,20 @@ def render_agent_constellation(agents, selected_key):
         function draw() {{
           t += 0.03;
           ctx.clearRect(0, 0, canvas.width, canvas.height);
-          ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
+          ctx.fillStyle = "rgba(203, 213, 225, 0.25)";
           for (let i = 0; i < 36; i++) {{
             const sx = ((i * 97 + t * 8) % canvas.width);
             const sy = ((i * 53) % canvas.height);
             ctx.beginPath();
-            ctx.arc(sx, sy, 1.4, 0, Math.PI * 2);
+            ctx.arc(sx, sy, 1.5, 0, Math.PI * 2);
             ctx.fill();
           }}
           const coords = nodes.map(n => ({{ ...n, px: n.x * canvas.width, py: n.y * canvas.height }}));
           for (let i = 0; i < coords.length; i++) {{
             for (let j = i + 1; j < coords.length; j++) {{
               if ((i + j) % 2 === 0 || coords[i].selected || coords[j].selected) {{
-                ctx.strokeStyle = (coords[i].selected || coords[j].selected) ? "rgba(56, 189, 248, 0.55)" : "rgba(148, 163, 184, 0.22)";
-                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 2 : 1.1;
+                ctx.strokeStyle = (coords[i].selected || coords[j].selected) ? "rgba(56, 189, 248, 0.65)" : "rgba(148, 163, 184, 0.28)";
+                ctx.lineWidth = (coords[i].selected || coords[j].selected) ? 2.2 : 1.2;
                 ctx.beginPath();
                 ctx.moveTo(coords[i].px, coords[i].py);
                 ctx.lineTo(coords[j].px, coords[j].py);
@@ -949,7 +1031,7 @@ def render_agent_constellation(agents, selected_key):
             const baseR = n.selected ? 22 : 17;
             const r = baseR * pulse;
             const grad = ctx.createRadialGradient(n.px, n.py, 2, n.px, n.py, r * 2.1);
-            grad.addColorStop(0, n.color + "AA");
+            grad.addColorStop(0, n.color + "BB");
             grad.addColorStop(1, n.color + "00");
             ctx.fillStyle = grad;
             ctx.beginPath();
@@ -961,18 +1043,18 @@ def render_agent_constellation(agents, selected_key):
             ctx.fill();
             if (n.selected) {{
               ctx.strokeStyle = "#ffffff";
-              ctx.lineWidth = 2.4;
+              ctx.lineWidth = 2.5;
               ctx.beginPath();
               ctx.arc(n.px, n.py, r * 0.92, 0, Math.PI * 2);
               ctx.stroke();
             }}
             ctx.fillStyle = "#ffffff";
-            ctx.font = "bold 12.5px sans-serif";
+            ctx.font = "bold 13px sans-serif";
             ctx.textAlign = "center";
-            ctx.fillText(n.title, n.px, n.py + r * 0.68 + 15);
-            ctx.fillStyle = "#e2e8f0";
-            ctx.font = "bold 10.5px sans-serif";
-            ctx.fillText(n.status, n.px, n.py + r * 0.68 + 28);
+            ctx.fillText(n.title, n.px, n.py + r * 0.68 + 16);
+            ctx.fillStyle = "#f1f5f9";
+            ctx.font = "bold 11px sans-serif";
+            ctx.fillText(n.status, n.px, n.py + r * 0.68 + 30);
           }});
           requestAnimationFrame(draw);
         }}
@@ -1083,12 +1165,13 @@ def main():
         <style>
           .stApp { background-color: #050811; color: #ffffff; }
           h1, h2, h3, p, span, div, label, .stSelectbox label { color: #ffffff !important; }
-          [data-testid="stMetricLabel"] { color: #e2e8f0 !important; font-size: 14px !important; font-weight: 700 !important; }
-          [data-testid="stMetricValue"] { color: #ffffff !important; font-size: 22px !important; font-weight: 800 !important; }
-          [data-testid="stMetricDelta"] { font-size: 14px !important; font-weight: 700 !important; }
-          div[data-baseweb="select"] > div { background-color: #111827 !important; color: #ffffff !important; border-color: #475569 !important; }
-          div.stButton > button:not([kind="primary"]) { background-color: #1e293b !important; color: #ffffff !important; border: 1px solid #64748b !important; font-weight: 700 !important; }
-          .agent-card, .full-metric-card { background: #0b1120; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+          [data-testid="stMetricLabel"] { color: #f1f5f9 !important; font-size: 14px !important; font-weight: 800 !important; }
+          [data-testid="stMetricValue"] { color: #ffffff !important; font-size: 23px !important; font-weight: 900 !important; }
+          [data-testid="stMetricDelta"] { font-size: 14.5px !important; font-weight: 800 !important; }
+          div[data-baseweb="select"] > div { background-color: #111827 !important; color: #ffffff !important; border-color: #64748b !important; font-weight: 700 !important; }
+          div.stButton > button:not([kind="primary"]) { background-color: #1e293b !important; color: #ffffff !important; border: 1.5px solid #64748b !important; font-weight: 800 !important; }
+          .idx-card { background: #0a1020; border: 1.5px solid #334155; border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
+          .agent-card, .full-metric-card { background: #0a1020; border: 1.5px solid #475569; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1098,7 +1181,7 @@ def main():
     c_top1, c_top2, c_top3 = st.columns([2, 1, 1])
     with c_top1:
         smart_api, status_msg = get_smartapi_client()
-        st.caption(f"SmartAPI Status: **{status_msg}**")
+        st.markdown(f"<div style='font-size:14px;font-weight:700;color:#e2e8f0;'>SmartAPI Status: <span style='color:#22c55e;'>{status_msg}</span></div>", unsafe_allow_html=True)
     with c_top2:
         auto_refresh = st.toggle("15s Auto Refresh", value=False)
     with c_top3:
@@ -1123,9 +1206,32 @@ def main():
         for idx, q in enumerate(quotes[row_start : row_start + 3]):
             with cols[idx]:
                 ltp_txt = fmt_val(q["ltp"])
-                chg_txt = f"{q['chg_pct']:+.2f}%" if q["chg_pct"] is not None else "N/A"
-                st.metric(q["name"], ltp_txt, chg_txt if q["chg_pct"] is not None else None)
-                st.caption(f"Prev Close: {fmt_val(q['prev_close'])}")
+                if q["chg_pct"] is not None:
+                    chg_val = q["chg_pct"]
+                    badge_bg = "rgba(34, 197, 94, 0.22)" if chg_val >= 0 else "rgba(239, 68, 68, 0.22)"
+                    badge_fg = "#4ade80" if chg_val >= 0 else "#f87171"
+                    arrow = "▲" if chg_val >= 0 else "▼"
+                    chg_html = (
+                        f"<span style='display:inline-block;background:{badge_bg};color:{badge_fg};"
+                        f"padding:2px 8px;border-radius:999px;font-size:13px;font-weight:800;margin-top:4px;'>"
+                        f"{arrow} {chg_val:+.2f}%</span>"
+                    )
+                else:
+                    chg_html = (
+                        "<span style='display:inline-block;background:rgba(148,163,184,0.2);color:#e2e8f0;"
+                        "padding:2px 8px;border-radius:999px;font-size:13px;font-weight:800;margin-top:4px;'>N/A</span>"
+                    )
+                st.markdown(
+                    f"""
+                    <div class="idx-card">
+                      <div style="font-size:13.5px;font-weight:800;color:#e2e8f0;">{q['name']}</div>
+                      <div style="font-size:22px;font-weight:900;color:#ffffff;margin-top:2px;">{ltp_txt}</div>
+                      <div>{chg_html}</div>
+                      <div style="font-size:12.5px;font-weight:700;color:#cbd5e1;margin-top:5px;">Prev Close: {fmt_val(q['prev_close'])}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
     st.divider()
     index_names = [c["name"] for c in INDEX_CONFIG]
@@ -1142,14 +1248,30 @@ def main():
     p5.metric("Day Low", fmt_val(sel_q["day_low"]))
 
     sr1, sr2, sr3, sr4 = st.columns(4)
-    sr1.metric("Support 1 (S1)", sel_q["s1"])
-    sr2.metric("Support 2 (S2)", sel_q["s2"])
-    sr3.metric("Resistance 1 (R1)", sel_q["r1"])
-    sr4.metric("Resistance 2 (R2)", sel_q["r2"])
+    sr1.markdown(
+        f'<div class="idx-card"><div style="color:#34d399;font-size:13px;font-weight:800;">Support 1 (S1)</div>'
+        f'<div style="color:#ffffff;font-size:21px;font-weight:900;margin-top:2px;">{sel_q["s1"]}</div></div>',
+        unsafe_allow_html=True,
+    )
+    sr2.markdown(
+        f'<div class="idx-card"><div style="color:#38bdf8;font-size:13px;font-weight:800;">Support 2 (S2)</div>'
+        f'<div style="color:#ffffff;font-size:21px;font-weight:900;margin-top:2px;">{sel_q["s2"]}</div></div>',
+        unsafe_allow_html=True,
+    )
+    sr3.markdown(
+        f'<div class="idx-card"><div style="color:#fb923c;font-size:13px;font-weight:800;">Resistance 1 (R1)</div>'
+        f'<div style="color:#ffffff;font-size:21px;font-weight:900;margin-top:2px;">{sel_q["r1"]}</div></div>',
+        unsafe_allow_html=True,
+    )
+    sr4.markdown(
+        f'<div class="idx-card"><div style="color:#fb7185;font-size:13px;font-weight:800;">Resistance 2 (R2)</div>'
+        f'<div style="color:#ffffff;font-size:21px;font-weight:900;margin-top:2px;">{sel_q["r2"]}</div></div>',
+        unsafe_allow_html=True,
+    )
 
     if selected_cfg.get("token"):
         candles_data = get_intraday_candles_cached(status_msg, selected_cfg["exch"], selected_cfg["token"])
-        render_candle_chart(candles_data, selected_name)
+        render_candle_chart(candles_data, selected_name, sel_q)
 
     st.divider()
     scrip_df = load_scrip_master()
@@ -1205,13 +1327,13 @@ def main():
     d2.metric("Max Pain", str(max_pain_val))
     w1, w2 = st.columns(2)
     w1.markdown(
-        f'<div class="full-metric-card"><div style="color:#e2e8f0;font-size:13px;font-weight:700;">Writing</div>'
-        f'<div style="color:#ffffff;font-size:18px;font-weight:800;margin-top:4px;">{writing_val}</div></div>',
+        f'<div class="full-metric-card"><div style="color:#f1f5f9;font-size:14px;font-weight:800;">Writing</div>'
+        f'<div style="color:#ffffff;font-size:19px;font-weight:900;margin-top:4px;">{writing_val}</div></div>',
         unsafe_allow_html=True,
     )
     w2.markdown(
-        f'<div class="full-metric-card"><div style="color:#e2e8f0;font-size:13px;font-weight:700;">Buildup</div>'
-        f'<div style="color:#ffffff;font-size:18px;font-weight:800;margin-top:4px;">{buildup_val}</div></div>',
+        f'<div class="full-metric-card"><div style="color:#f1f5f9;font-size:14px;font-weight:800;">Buildup</div>'
+        f'<div style="color:#ffffff;font-size:19px;font-weight:900;margin-top:4px;">{buildup_val}</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1230,7 +1352,8 @@ def main():
     )
     live_reason = (
         f"LTP {sel_q['ltp']} (Open {sel_q['open']}, PrevClose {sel_q['prev_close']}) | "
-        f"PCR {pcr_val} | MaxPain {max_pain_val} | {writing_val} | {buildup_val} | S1 {sel_q['s1']} / R1 {sel_q['r1']}"
+        f"PCR {pcr_val} | MaxPain {max_pain_val} | {writing_val} | {buildup_val} | "
+        f"S1 {sel_q['s1']} / S2 {sel_q['s2']} | R1 {sel_q['r1']} / R2 {sel_q['r2']}"
     )
     state = sync_paper_engine(
         selected_name,
@@ -1251,11 +1374,11 @@ def main():
         st.markdown(
             f"""
             <div class="agent-card">
-              <div style="font-size:18px;font-weight:800;color:{active_agent['color']};">
+              <div style="font-size:18px;font-weight:900;color:{active_agent['color']};">
                 {active_agent['title']} — <span style="color:#ffffff;">{active_agent['role']}</span>
               </div>
-              <div style="font-size:15px;color:#f1f5f9;margin-top:4px;">Status: <b>{active_agent['status']}</b></div>
-              <div style="font-size:15px;color:#ffffff;margin-top:6px;">{active_agent['detail']}</div>
+              <div style="font-size:15.5px;font-weight:700;color:#ffffff;margin-top:5px;">Status: <b>{active_agent['status']}</b></div>
+              <div style="font-size:15.5px;font-weight:700;color:#ffffff;margin-top:6px;">{active_agent['detail']}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1271,22 +1394,22 @@ def main():
             pts = (sel_q["ltp"] - pos["entry"]) if pos["side"] == "BUY" else (pos["entry"] - sel_q["ltp"])
             live_pnl = round(pts * pos["qty"], 2)
 
-        cap_color = "#22c55e" if cap >= start_cap else "#ef4444"
-        realized_color = "#22c55e" if realized_pnl >= 0 else "#ef4444"
-        live_color = "#22c55e" if live_pnl >= 0 else "#ef4444"
+        cap_color = "#4ade80" if cap >= start_cap else "#f87171"
+        realized_color = "#4ade80" if realized_pnl >= 0 else "#f87171"
+        live_color = "#4ade80" if live_pnl >= 0 else "#f87171"
 
         st.markdown(
             f"""
             <div class="agent-card">
-              <div style="font-size:13px;color:#e2e8f0;font-weight:800;">PAPER ACCOUNT (PERSISTENT ENGINE)</div>
-              <div style="font-size:28px;font-weight:900;color:{cap_color};margin-top:4px;">₹{cap:,.2f}</div>
-              <div style="font-size:15px;color:#ffffff;margin-top:6px;">
-                Net Realized P&amp;L: <b style="color:{realized_color};">₹{realized_pnl:+,.2f}</b> (Base ₹{start_cap:,.0f})
+              <div style="font-size:14px;color:#f1f5f9;font-weight:900;letter-spacing:0.3px;">PAPER ACCOUNT (PERSISTENT ENGINE)</div>
+              <div style="font-size:30px;font-weight:900;color:{cap_color};margin-top:5px;">₹{cap:,.2f}</div>
+              <div style="font-size:16px;font-weight:800;color:#ffffff;margin-top:8px;">
+                Net Realized P&amp;L: <span style="color:{realized_color};">₹{realized_pnl:+,.2f}</span> <span style="color:#e2e8f0;font-size:14px;">(Base ₹{start_cap:,.0f})</span>
               </div>
-              <div style="font-size:15px;color:#ffffff;margin-top:4px;">
-                Live Unrealized P&amp;L: <b style="color:{live_color};">₹{live_pnl:+,.2f}</b>
+              <div style="font-size:16px;font-weight:800;color:#ffffff;margin-top:6px;">
+                Live Unrealized P&amp;L: <span style="color:{live_color};">₹{live_pnl:+,.2f}</span>
               </div>
-              <div style="font-size:12px;color:#cbd5e1;margin-top:6px;">Last Sync: {state.get('updated_at') or 'N/A'}</div>
+              <div style="font-size:13.5px;font-weight:700;color:#f1f5f9;margin-top:8px;">Last Sync: {state.get('updated_at') or 'N/A'}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1296,8 +1419,8 @@ def main():
             st.markdown(
                 f"""
                 <div class="agent-card">
-                  <div style="font-size:16px;font-weight:800;color:#38bdf8;">Paper Trade Engine — STANDBY</div>
-                  <div style="font-size:14px;color:#ffffff;margin-top:6px;line-height:1.5;">
+                  <div style="font-size:17px;font-weight:900;color:#38bdf8;">Paper Trade Engine — STANDBY</div>
+                  <div style="font-size:15px;font-weight:700;color:#ffffff;margin-top:6px;line-height:1.55;">
                     कोई खुला पेपर-ट्रेड नहीं है।<br>
                     <b>स्थिति:</b> {hold_reason}
                   </div>
@@ -1309,8 +1432,8 @@ def main():
             st.markdown(
                 f"""
                 <div class="agent-card">
-                  <div style="font-size:16px;font-weight:800;color:#22c55e;">ACTIVE PAPER TRADE ({pos['index']})</div>
-                  <div style="font-size:14px;color:#ffffff;margin-top:6px;line-height:1.6;">
+                  <div style="font-size:17px;font-weight:900;color:#4ade80;">ACTIVE PAPER TRADE ({pos['index']})</div>
+                  <div style="font-size:15px;font-weight:700;color:#ffffff;margin-top:6px;line-height:1.65;">
                     <b>Setup:</b> {pos['setup']}<br>
                     <b>Entry:</b> {pos['entry']} ({pos.get('entry_time', '')})<br>
                     <b>SL / Trailing SL:</b> {pos['sl']} / {pos['tsl']}<br>
