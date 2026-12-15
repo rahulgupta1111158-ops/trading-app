@@ -1,267 +1,432 @@
 import datetime
 import json
+import math
 import os
+import time
 from zoneinfo import ZoneInfo
+import pandas as pd
 import pyotp
 import requests
 from SmartApi import SmartConnect
 
-from mobile_app import (
-    INDEX_CONFIG,
-    IST,
-    TRADE_LOG_FILE,
-    build_option_chain_df,
-    calculate_max_pain,
-    classify_buildup,
-    classify_writing,
-    evaluate_8_agents,
-    fetch_option_market_data,
-    get_index_quote,
-    get_option_contracts,
-    load_scrip_master,
-    load_trade_log,
-    save_trade_log,
-    sync_paper_engine,
-)
+IST = ZoneInfo("Asia/Kolkata")
+SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+TRADE_LOG_FILE = "paper_trades_log.json"
+DEFAULT_STARTING_CAPITAL = 100000.0
 
-ALERT_STATE_FILE = "alert_state.json"
+INDEX_CONFIG = [
+    {"name": "Nifty", "exch": "NSE", "fo_exch": "NFO", "fo_name": "NIFTY", "token": "99926000", "step": 50, "has_oc": True},
+    {"name": "Bank Nifty", "exch": "NSE", "fo_exch": "NFO", "fo_name": "BANKNIFTY", "token": "99926009", "step": 100, "has_oc": True},
+    {"name": "Sensex", "exch": "BSE", "fo_exch": "BFO", "fo_name": "SENSEX", "token": "99919000", "step": 100, "has_oc": True},
+    {"name": "FinNifty", "exch": "NSE", "fo_exch": "NFO", "fo_name": "FINNIFTY", "token": "99926037", "step": 50, "has_oc": True},
+    {"name": "Midcap Nifty", "exch": "NSE", "fo_exch": "NFO", "fo_name": "MIDCPNIFTY", "token": "99926074", "step": 25, "has_oc": True},
+    {"name": "Bankex", "exch": "BSE", "fo_exch": "BFO", "fo_name": "BANKEX", "token": "99919012", "step": 100, "has_oc": False},
+]
 
 
-def load_alert_state():
-    if os.path.exists(ALERT_STATE_FILE):
-        try:
-            with open(ALERT_STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {"last_sent": {}, "last_writing": None}
-
-
-def save_alert_state(alert_state):
+def safe_float(val):
     try:
-        with open(ALERT_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(alert_state, f, indent=2, ensure_ascii=False)
+        if val is None or val == "":
+            return None
+        num = float(val)
+        return None if math.isnan(num) or math.isinf(num) else num
+    except Exception:
+        return None
+
+
+def parse_expiry_date(exp_str):
+    if not exp_str:
+        return None
+    s = str(exp_str).strip()
+    for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d", "%d-%b-%Y"):
+        try:
+            return datetime.datetime.strptime(s.upper(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def load_trade_log():
+    default_state = {
+        "starting_capital": DEFAULT_STARTING_CAPITAL,
+        "capital": DEFAULT_STARTING_CAPITAL,
+        "open_pos": None,
+        "history": [],
+        "last_oi": {},
+        "alert_state": {},
+        "updated_at": None,
+    }
+    if not os.path.exists(TRADE_LOG_FILE):
+        return default_state
+    try:
+        with open(TRADE_LOG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            hist = data.get("history", [])
+            if not isinstance(hist, list):
+                hist = []
+            hist_pnl = round(sum(float(item.get("pnl", 0.0) or 0.0) for item in hist if isinstance(item, dict)), 2)
+            raw_start = data.get("starting_capital")
+            raw_cap = data.get("capital")
+            start_cap = float(raw_start) if raw_start is not None else DEFAULT_STARTING_CAPITAL
+            curr_cap = round(float(raw_cap), 2) if raw_cap is not None else round(start_cap + hist_pnl, 2)
+            return {
+                "starting_capital": round(start_cap, 2),
+                "capital": curr_cap,
+                "open_pos": data.get("open_pos"),
+                "history": hist,
+                "last_oi": data.get("last_oi", {}) if isinstance(data.get("last_oi"), dict) else {},
+                "alert_state": data.get("alert_state", {}) if isinstance(data.get("alert_state"), dict) else {},
+                "updated_at": data.get("updated_at"),
+            }
     except Exception:
         pass
+    return default_state
 
 
-def send_whatsapp_alert(message_text):
-    token = os.getenv("WHATSAPP_TOKEN")
-    phone_id = os.getenv("WHATSAPP_PHONE_ID")
-    to_number = os.getenv("WHATSAPP_TO")
-    webhook_url = os.getenv("ALERT_WEBHOOK_URL")
+def save_trade_log(state_data):
+    state_data["updated_at"] = datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    with open(TRADE_LOG_FILE, "w", encoding="utf-8") as f:
+        json.dump(state_data, f, indent=2, ensure_ascii=False)
 
+
+def send_alert_message(text_msg):
     sent = False
+    webhook_url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+    webhook_token = os.environ.get("ALERT_WEBHOOK_TOKEN", "").strip()
+
     if webhook_url:
         try:
-            r = requests.post(webhook_url, json={"text": message_text}, timeout=12)
-            if r.status_code < 300:
+            headers = {"Content-Type": "application/json"}
+            if webhook_token:
+                headers["Authorization"] = f"Bearer {webhook_token}"
+            payload = {
+                "text": text_msg,
+                "message": text_msg,
+                "source": "My AI Trading Brain",
+                "timestamp": datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            }
+            resp = requests.post(webhook_url, json=payload, headers=headers, timeout=12)
+            if resp.status_code < 300:
                 sent = True
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Webhook error: {e}")
 
-    if token and phone_id and to_number:
-        url = f"https://graph.facebook.com/v20.0/{phone_id}/messages"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": str(to_number).strip(),
-            "type": "text",
-            "text": {"preview_url": False, "body": message_text[:3900]},
-        }
+    wa_token = os.environ.get("WHATSAPP_TOKEN", "").strip()
+    wa_phone_id = os.environ.get("WHATSAPP_PHONE_ID", "").strip()
+    wa_to = os.environ.get("WHATSAPP_TO", "").strip()
+
+    if wa_token and wa_phone_id and wa_to:
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=15)
-            if r.status_code < 300:
+            url = f"https://graph.facebook.com/v21.0/{wa_phone_id}/messages"
+            headers = {
+                "Authorization": f"Bearer {wa_token}",
+                "Content-Type": "application/json",
+            }
+            body = {
+                "messaging_product": "whatsapp",
+                "to": wa_to,
+                "type": "text",
+                "text": {"body": text_msg},
+            }
+            resp = requests.post(url, json=body, headers=headers, timeout=12)
+            if resp.status_code < 300:
                 sent = True
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"WhatsApp API error: {e}")
 
     return sent
 
 
-def maybe_send_alerts(prev_state, new_state, index_name, quote_data, pcr_val, max_pain_val, writing_val, buildup_val):
-    alert_state = load_alert_state()
-    last_sent = alert_state.get("last_sent", {})
-    now_ts = datetime.datetime.now(IST).timestamp()
-    cooldown_sec = 1800  # 30 मिनट का कूल-डाउन ताकि बार-बार स्पैम न हो
-
-    prev_pos = prev_state.get("open_pos")
-    curr_pos = new_state.get("open_pos")
-    prev_hist_len = len(prev_state.get("history", []))
-    curr_hist = new_state.get("history", [])
-
-    # 1. नया ट्रेड खुला
-    if prev_pos is None and curr_pos is not None:
-        msg = (
-            f"🟢 *PAPER TRADE OPEN ({curr_pos.get('index')})*\n"
-            f"Setup: {curr_pos.get('setup')}\n"
-            f"Entry: {curr_pos.get('entry')} | Qty: {curr_pos.get('qty')}\n"
-            f"SL: {curr_pos.get('sl')} | T1: {curr_pos.get('t1')} | T2: {curr_pos.get('t2')}\n"
-            f"PCR: {pcr_val} | Max Pain: {max_pain_val}\n"
-            f"वजह: {curr_pos.get('reason', 'N/A')}"
-        )
-        if send_whatsapp_alert(msg):
-            last_sent["trade_open"] = now_ts
-
-    # 2. ट्रेड बंद हुआ (SL / Target / Exit)
-    if len(curr_hist) > prev_hist_len:
-        last_tr = curr_hist[-1]
-        pnl_v = float(last_tr.get("pnl", 0.0))
-        icon = "🟢" if pnl_v >= 0 else "🔴"
-        msg = (
-            f"{icon} *PAPER TRADE CLOSED ({last_tr.get('index')})*\n"
-            f"Reason: {last_tr.get('reason')}\n"
-            f"Entry: {last_tr.get('entry')} → Exit: {last_tr.get('exit')}\n"
-            f"Trade P&L: ₹{pnl_v:+,.2f}\n"
-            f"Updated Balance: ₹{new_state.get('capital', 0):,.2f}"
-        )
-        if send_whatsapp_alert(msg):
-            last_sent["trade_close"] = now_ts
-
-    # 3. Call / Put Writing बदलाव अलर्ट
-    if writing_val in ("Call Writing", "Put Writing") and writing_val != alert_state.get("last_writing"):
-        if now_ts - float(last_sent.get("writing_change", 0)) >= cooldown_sec:
-            msg = (
-                f"📊 *OI WRITING ALERT ({index_name})*\n"
-                f"Writing: {writing_val} | Buildup: {buildup_val}\n"
-                f"LTP: {quote_data.get('ltp')} | PCR: {pcr_val} | Max Pain: {max_pain_val}"
-            )
-            if send_whatsapp_alert(msg):
-                last_sent["writing_change"] = now_ts
-        alert_state["last_writing"] = writing_val
-
-    # 4. S1 या R1 लेवल के पास पहुँचने का अलर्ट
-    ltp = quote_data.get("ltp")
-    s1 = quote_data.get("s1_num")
-    r1 = quote_data.get("r1_num")
-    step = next((c["step"] for c in INDEX_CONFIG if c["name"] == index_name), 50)
-    near_thresh = max(10.0, step * 0.35)
-
-    if ltp is not None:
-        if r1 is not None and abs(r1 - ltp) <= near_thresh:
-            if now_ts - float(last_sent.get("level_r1", 0)) >= cooldown_sec:
-                msg = f"🎯 *RESISTANCE R1 ALERT ({index_name})*\nLTP {ltp} is near R1 ({r1}) | PCR: {pcr_val}"
-                if send_whatsapp_alert(msg):
-                    last_sent["level_r1"] = now_ts
-        if s1 is not None and abs(ltp - s1) <= near_thresh:
-            if now_ts - float(last_sent.get("level_s1", 0)) >= cooldown_sec:
-                msg = f"🛡️ *SUPPORT S1 ALERT ({index_name})*\nLTP {ltp} is near S1 ({s1}) | PCR: {pcr_val}"
-                if send_whatsapp_alert(msg):
-                    last_sent["level_s1"] = now_ts
-
-    alert_state["last_sent"] = last_sent
-    save_alert_state(alert_state)
+def get_smart_client():
+    api_key = os.environ.get("ANGEL_API_KEY", "").strip()
+    client_code = os.environ.get("ANGEL_CLIENT_CODE", "").strip()
+    mpin = os.environ.get("ANGEL_MPIN", "").strip()
+    totp_secret = os.environ.get("ANGEL_TOTP_SECRET", "").strip()
+    if not all([api_key, client_code, mpin, totp_secret]):
+        raise RuntimeError("Missing Angel SmartAPI environment secrets.")
+    client = SmartConnect(api_key=api_key)
+    totp = pyotp.TOTP(totp_secret).now()
+    session = client.generateSession(client_code, mpin, totp)
+    if not session or not session.get("status"):
+        raise RuntimeError(f"SmartAPI login failed: {session}")
+    return client
 
 
-def analyze_index(smart_api, cfg, scrip_df, persistent_oi_map, status_msg="Connected"):
-    q = get_index_quote(smart_api, cfg, status_msg)
-    pcr_val = "N/A"
-    max_pain_val = "N/A"
-    writing_val = "N/A"
-    buildup_val = "N/A"
-    oc_df = build_option_chain_df(q["ltp"], cfg["step"], [], {}, num_strikes=12)
+def load_scrip_master():
+    try:
+        resp = requests.get(SCRIP_MASTER_URL, timeout=20)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and data:
+                return pd.DataFrame(data)
+    except Exception:
+        pass
+    return pd.DataFrame()
 
-    if cfg.get("has_oc") and q["ltp"] is not None and not scrip_df.empty:
-        _, contracts = get_option_contracts(
-            scrip_df, cfg["fo_exch"], cfg["fo_name"], q["ltp"], cfg["step"], num_strikes=12
-        )
-        market_map = fetch_option_market_data(smart_api, contracts, persistent_oi_map=persistent_oi_map)
-        oc_df = build_option_chain_df(q["ltp"], cfg["step"], contracts, market_map, num_strikes=12)
-        if not oc_df.empty:
-            total_call_oi = oc_df["Call OI"].sum(skipna=True)
-            total_put_oi = oc_df["Put OI"].sum(skipna=True)
-            if total_call_oi > 0:
-                pcr_val = round(total_put_oi / total_call_oi, 2)
-            max_pain_val = calculate_max_pain(oc_df)
-            c_chg = oc_df["Call Chg OI"].sum(skipna=True) if oc_df["Call Chg OI"].notna().any() else None
-            p_chg = oc_df["Put Chg OI"].sum(skipna=True) if oc_df["Put Chg OI"].notna().any() else None
-            writing_val = classify_writing(c_chg, p_chg)
-            net_chg = (c_chg or 0.0) + (p_chg or 0.0) if (c_chg is not None or p_chg is not None) else None
-            prev_oi = (total_call_oi + total_put_oi) - (net_chg or 0.0)
-            net_pct = (net_chg / prev_oi) * 100.0 if (net_chg is not None and prev_oi > 0) else None
-            buildup_val = classify_buildup(q["chg_pct"], net_chg, net_pct)
 
-    _, setup_signal, hold_reason = evaluate_8_agents(
-        q, pcr_val, max_pain_val, writing_val, buildup_val, oc_df, kill_switch=False, allow_after_hours=False
-    )
-    reason_text = (
-        f"LTP {q['ltp']} (Open {q['open']}, PrevClose {q['prev_close']}) | "
-        f"PCR {pcr_val} | MaxPain {max_pain_val} | {writing_val} | {buildup_val} | S1 {q['s1']} / R1 {q['r1']}"
-    )
+def get_prev_day_ohlc(client, exch, token):
+    try:
+        now = datetime.datetime.now(IST)
+        params = {
+            "exchange": exch,
+            "symboltoken": str(token),
+            "interval": "ONE_DAY",
+            "fromdate": (now - datetime.timedelta(days=12)).strftime("%Y-%m-%d %H:%M"),
+            "todate": now.strftime("%Y-%m-%d %H:%M"),
+        }
+        resp = client.getCandleData(params)
+        candles = resp.get("data") if isinstance(resp, dict) else None
+        if candles:
+            today_str = now.strftime("%Y-%m-%d")
+            last_c = candles[-1]
+            prev_c = candles[-2] if (len(candles) >= 2 and str(last_c[0]).startswith(today_str)) else last_c
+            return safe_float(prev_c[2]), safe_float(prev_c[3])
+    except Exception:
+        pass
+    return None, None
+
+
+def get_quote_and_levels(client, cfg):
+    ltp = open_p = day_high = day_low = prev_close = None
+    try:
+        q = client.ltpData(cfg["exch"], cfg["name"] if cfg["exch"] == "BSE" else ("Nifty 50" if cfg["name"] == "Nifty" else cfg["name"]), str(cfg["token"]))
+        if isinstance(q, dict) and q.get("status") and q.get("data"):
+            d = q["data"]
+            ltp = safe_float(d.get("ltp"))
+            open_p = safe_float(d.get("open"))
+            day_high = safe_float(d.get("high"))
+            day_low = safe_float(d.get("low"))
+            prev_close = safe_float(d.get("close"))
+    except Exception:
+        pass
+
+    prev_high, prev_low = get_prev_day_ohlc(client, cfg["exch"], cfg["token"])
+    ref_h = day_high if day_high is not None else prev_high
+    ref_l = day_low if day_low is not None else prev_low
+    ref_c = prev_close if prev_close is not None else ltp
+
+    s1 = s2 = r1 = r2 = None
+    if None not in (ref_h, ref_l, ref_c):
+        pivot = (ref_h + ref_l + ref_c) / 3.0
+        rng = ref_h - ref_l
+        s1 = round((2 * pivot) - ref_h, 2)
+        r1 = round((2 * pivot) - ref_l, 2)
+        s2 = round(pivot - rng, 2)
+        r2 = round(pivot + rng, 2)
+
+    chg_pct = round(((ltp - prev_close) / prev_close) * 100, 2) if (ltp is not None and prev_close not in (None, 0)) else None
     return {
-        "cfg": cfg,
-        "quote": q,
-        "pcr": pcr_val,
-        "max_pain": max_pain_val,
-        "writing": writing_val,
-        "buildup": buildup_val,
-        "signal": setup_signal,
-        "hold_reason": hold_reason,
-        "reason": reason_text,
+        "name": cfg["name"],
+        "ltp": ltp,
+        "open": open_p,
+        "day_high": day_high,
+        "day_low": day_low,
+        "prev_close": prev_close,
+        "chg_pct": chg_pct,
+        "s1": s1,
+        "s2": s2,
+        "r1": r1,
+        "r2": r2,
     }
 
 
-def run_background_cycle():
-    api_key = os.getenv("ANGEL_API_KEY")
-    client_code = os.getenv("ANGEL_CLIENT_CODE")
-    mpin = os.getenv("ANGEL_MPIN")
-    totp_secret = os.getenv("ANGEL_TOTP_SECRET")
+def analyze_option_chain(client, scrip_df, cfg, spot_ltp, oi_tracker):
+    if not cfg["has_oc"] or spot_ltp is None or scrip_df.empty:
+        return "N/A", "N/A", "N/A"
+    needed = {"exch_seg", "name", "symbol", "token", "expiry", "strike"}
+    if not needed.issubset(set(scrip_df.columns)):
+        return "N/A", "N/A", "N/A"
 
-    if not all([api_key, client_code, mpin, totp_secret]):
-        raise RuntimeError("Missing ANGEL_* environment secrets.")
+    sub = scrip_df[(scrip_df["exch_seg"] == cfg["fo_exch"]) & (scrip_df["name"] == cfg["fo_name"])].copy()
+    if sub.empty:
+        return "N/A", "N/A", "N/A"
 
-    smart_api = SmartConnect(api_key=api_key)
-    totp = pyotp.TOTP(totp_secret).now()
-    session = smart_api.generateSession(client_code, mpin, totp)
-    if not (session and session.get("status")):
-        raise RuntimeError("SmartAPI session generation failed.")
+    today = datetime.datetime.now(IST).date()
+    sub["_exp"] = sub["expiry"].apply(parse_expiry_date)
+    sub = sub[sub["_exp"].notna() & (sub["_exp"] >= today)]
+    if sub.empty:
+        return "N/A", "N/A", "N/A"
 
-    prev_state = load_trade_log()
-    persistent_oi_map = dict(prev_state.get("last_oi", {}))
+    nearest_exp = min(sub["_exp"].unique())
+    exp_df = sub[sub["_exp"] == nearest_exp].copy()
+    exp_df["_s_raw"] = pd.to_numeric(exp_df["strike"], errors="coerce")
+    atm = int(round(spot_ltp / cfg["step"]) * cfg["step"])
+    targets = {atm + (i * cfg["step"]) for i in range(-8, 9)}
+
+    def norm_s(v):
+        if pd.isna(v):
+            return None
+        if v in targets:
+            return int(v)
+        if (v / 100.0) in targets:
+            return int(v / 100.0)
+        return None
+
+    exp_df["_s_norm"] = exp_df["_s_raw"].apply(norm_s)
+    exp_df = exp_df[exp_df["_s_norm"].notna()]
+
+    tokens = []
+    meta = {}
+    for _, r in exp_df.iterrows():
+        sym = str(r["symbol"]).upper()
+        otype = "CE" if sym.endswith("CE") else ("PE" if sym.endswith("PE") else None)
+        if otype:
+            tok = str(r["token"])
+            tokens.append(tok)
+            meta[tok] = otype
+
+    unique_tokens = list(dict.fromkeys(tokens))
+    if not unique_tokens:
+        return "N/A", "N/A", "N/A"
+
+    total_call_oi = total_put_oi = 0.0
+    total_call_chg = total_put_chg = 0.0
+
+    for i in range(0, len(unique_tokens), 50):
+        batch = unique_tokens[i : i + 50]
+        try:
+            resp = client.getMarketData("FULL", {cfg["fo_exch"]: batch})
+            fetched = resp.get("data", {}).get("fetched", []) if isinstance(resp, dict) else []
+            for item in fetched:
+                tok = str(item.get("symbolToken", ""))
+                otype = meta.get(tok)
+                if not otype:
+                    continue
+                oi_v = safe_float(item.get("opnInterest")) or 0.0
+                prev_oi_v = safe_float(item.get("prevOpenInterest"))
+                if prev_oi_v not in (None, 0):
+                    chg_v = oi_v - prev_oi_v
+                else:
+                    chg_v = (oi_v - oi_tracker[tok]) if tok in oi_tracker else 0.0
+                    oi_tracker[tok] = oi_v
+
+                if otype == "CE":
+                    total_call_oi += oi_v
+                    total_call_chg += chg_v
+                else:
+                    total_put_oi += oi_v
+                    total_put_chg += chg_v
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+    pcr_val = round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else "N/A"
+    if abs(total_call_chg) < 1 and abs(total_put_chg) < 1:
+        writing = "Flat / No Fresh Writing"
+    elif total_put_chg > total_call_chg and total_put_chg > 0:
+        writing = "Put Writing"
+    elif total_call_chg > total_put_chg and total_call_chg > 0:
+        writing = "Call Writing"
+    else:
+        writing = "Balanced / Mixed"
+
+    return str(pcr_val), writing, f"CE_Chg:{total_call_chg:.0f}|PE_Chg:{total_put_chg:.0f}"
+
+
+def check_level_proximity(ltp, q):
+    if ltp is None:
+        return None
+    for label in ("R2", "R1", "S1", "S2"):
+        lvl = q.get(label.lower())
+        if lvl is not None and abs(ltp - lvl) <= max(8.0, ltp * 0.0005):
+            return f"NEAR_{label}_{lvl}"
+    return "CLEAR"
+
+
+def run_cycle():
+    now_ist = datetime.datetime.now(IST)
+    market_open = (now_ist.weekday() < 5) and (datetime.time(9, 15) <= now_ist.time() <= datetime.time(15, 30))
+
+    state = load_trade_log()
+    oi_tracker = state.get("last_oi", {})
+    alert_state = state.get("alert_state", {})
+
+    client = get_smart_client()
     scrip_df = load_scrip_master()
 
-    allowed_names_raw = os.getenv("TRADE_INDICES", "Nifty,Bank Nifty,Sensex,FinNifty,Midcap Nifty,Bankex")
-    allowed_names = [x.strip() for x in allowed_names_raw.split(",") if x.strip()]
-    candidate_cfgs = [c for c in INDEX_CONFIG if c["name"] in allowed_names and c.get("token")]
-    if not candidate_cfgs:
-        candidate_cfgs = [INDEX_CONFIG[0]]
+    for cfg in INDEX_CONFIG:
+        q = get_quote_and_levels(client, cfg)
+        ltp = q["ltp"]
+        pcr_val, writing_val, _ = analyze_option_chain(client, scrip_df, cfg, ltp, oi_tracker)
+        prox = check_level_proximity(ltp, q)
 
-    analyses = [analyze_index(smart_api, c, scrip_df, persistent_oi_map) for c in candidate_cfgs]
+        prev_rec = alert_state.get(cfg["name"], {})
+        prev_writing = prev_rec.get("writing")
+        prev_prox = prev_rec.get("prox")
 
-    open_pos = prev_state.get("open_pos")
-    if open_pos is not None:
-        target_name = open_pos.get("index", candidate_cfgs[0]["name"])
-        chosen = next((a for a in analyses if a["cfg"]["name"] == target_name), analyses[0])
-    else:
-        signaled = [a for a in analyses if a["signal"] != "NONE" and a["quote"]["ltp"] is not None]
-        chosen = signaled[0] if signaled else next((a for a in analyses if a["quote"]["ltp"] is not None), analyses[0])
+        if writing_val != "N/A" and prev_writing and writing_val != prev_writing:
+            send_alert_message(
+                f"📊 Writing Change [{cfg['name']}]\n"
+                f"LTP: {ltp} ({q['chg_pct']}%)\n"
+                f"Writing: {prev_writing} ➔ {writing_val} | PCR: {pcr_val}\n"
+                f"S1/S2: {q['s1']} / {q['s2']} | R1/R2: {q['r1']} / {q['r2']}"
+            )
 
-    updated = sync_paper_engine(
-        chosen["cfg"]["name"],
-        chosen["quote"]["ltp"],
-        chosen["signal"],
-        kill_switch=False,
-        trade_reason=chosen["reason"],
-    )
-    updated["last_oi"] = persistent_oi_map
-    save_trade_log(updated)
+        if prox and prox != "CLEAR" and prox != prev_prox:
+            send_alert_message(
+                f"🎯 Level Alert [{cfg['name']}]\n"
+                f"Status: {prox}\n"
+                f"LTP: {ltp} | S1/S2: {q['s1']} / {q['s2']} | R1/R2: {q['r1']} / {q['r2']}"
+            )
 
-    maybe_send_alerts(
-        prev_state,
-        updated,
-        chosen["cfg"]["name"],
-        chosen["quote"],
-        chosen["pcr"],
-        chosen["max_pain"],
-        chosen["writing"],
-        chosen["buildup"],
-    )
+        if market_open and ltp is not None and q["prev_close"] is not None:
+            pos = state.get("open_pos")
+            if pos and pos.get("index") == cfg["name"]:
+                if pos["side"] == "BUY":
+                    if ltp > pos["peak"]:
+                        pos["peak"] = ltp
+                        pos["tsl"] = max(pos["tsl"], round(pos["peak"] - pos["sl_pts"], 2))
+                    if ltp <= pos["tsl"] or ltp >= pos["t2"]:
+                        exit_reason = "TARGET 2 HIT" if ltp >= pos["t2"] else "SL / TSL HIT"
+                        pnl_val = round((ltp - pos["entry"]) * pos["qty"], 2)
+                        state["capital"] = round(float(state["capital"]) + pnl_val, 2)
+                        state["history"].append({**pos, "exit": ltp, "exit_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"), "reason": exit_reason, "pnl": pnl_val})
+                        state["open_pos"] = None
+                        send_alert_message(
+                            f"❌ Trade Closed [{cfg['name']}] — {exit_reason}\n"
+                            f"Exit: {ltp} | P&L: ₹{pnl_val:+,.2f} | Capital: ₹{state['capital']:,.2f}"
+                        )
+            elif state.get("open_pos") is None:
+                pcr_num = float(pcr_val) if pcr_val != "N/A" else None
+                bull = (ltp > q["prev_close"]) and (q["open"] is None or ltp >= q["open"]) and (pcr_num is None or pcr_num >= 0.90)
+                bear = (ltp < q["prev_close"]) and (q["open"] is None or ltp <= q["open"]) and (pcr_num is None or pcr_num <= 1.15)
+                if bull or bear:
+                    sl_pts = round(max(15.0, ltp * 0.0012), 2)
+                    side = "BUY" if bull else "SELL"
+                    setup_lbl = "BUY CE / BULLISH" if bull else "BUY PE / BEARISH"
+                    t1 = round(ltp + sl_pts * 1.5, 2) if bull else round(ltp - sl_pts * 1.5, 2)
+                    t2 = round(ltp + sl_pts * 2.5, 2) if bull else round(ltp - sl_pts * 2.5, 2)
+                    sl_p = round(ltp - sl_pts, 2) if bull else round(ltp + sl_pts, 2)
+                    state["open_pos"] = {
+                        "index": cfg["name"],
+                        "side": side,
+                        "setup": setup_lbl,
+                        "reason": f"{setup_lbl} | PCR {pcr_val} | {writing_val}",
+                        "entry_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+                        "entry": ltp,
+                        "peak": ltp,
+                        "sl_pts": sl_pts,
+                        "sl": sl_p,
+                        "tsl": sl_p,
+                        "t1": t1,
+                        "t2": t2,
+                        "qty": 50,
+                    }
+                    send_alert_message(
+                        f"🚀 New Paper Trade [{cfg['name']}]\n"
+                        f"Setup: {setup_lbl} @ {ltp}\n"
+                        f"SL: {sl_p} | T1: {t1} | T2: {t2}\n"
+                        f"PCR: {pcr_val} | {writing_val}"
+                    )
+
+        alert_state[cfg["name"]] = {"writing": writing_val, "prox": prox}
+
+    state["last_oi"] = oi_tracker
+    state["alert_state"] = alert_state
+    save_trade_log(state)
+    print(f"Cycle finished at {state['updated_at']} | Capital: ₹{state['capital']:,.2f}")
 
 
 if __name__ == "__main__":
-    run_background_cycle()
+    run_cycle()
