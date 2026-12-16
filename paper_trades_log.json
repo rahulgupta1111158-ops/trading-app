@@ -389,19 +389,19 @@
       "prox": "CLEAR"
     },
     "Bank Nifty": {
-      "writing": "Balanced / Mixed",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Sensex": {
-      "writing": "Put Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "FinNifty": {
-      "writing": "Put Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Midcap Nifty": {
-      "writing": "Put Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Bankex": {
@@ -409,5 +409,5 @@
       "prox": "CLEAR"
     }
   },
-  "updated_at": "2026-12-16 05:24:38 IST"
+  "updated_at": "2026-12-16 05:40:59 IST"
 }
