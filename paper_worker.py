@@ -92,9 +92,26 @@ def save_trade_log(state_data):
 
 def send_alert_message(text_msg):
     sent = False
+
+    # 1. Telegram Bot API (सबसे आसान और तुरंत अलर्ट)
+    tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if tg_token and tg_chat_id:
+        try:
+            tg_url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+            resp = requests.post(
+                tg_url,
+                json={"chat_id": tg_chat_id, "text": text_msg},
+                timeout=12,
+            )
+            if resp.status_code < 300:
+                sent = True
+        except Exception as e:
+            print(f"Telegram error: {e}")
+
+    # 2. Custom Webhook URL
     webhook_url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
     webhook_token = os.environ.get("ALERT_WEBHOOK_TOKEN", "").strip()
-
     if webhook_url:
         try:
             headers = {"Content-Type": "application/json"}
@@ -112,10 +129,10 @@ def send_alert_message(text_msg):
         except Exception as e:
             print(f"Webhook error: {e}")
 
+    # 3. WhatsApp Cloud API (यदि कभी सेट हो)
     wa_token = os.environ.get("WHATSAPP_TOKEN", "").strip()
     wa_phone_id = os.environ.get("WHATSAPP_PHONE_ID", "").strip()
     wa_to = os.environ.get("WHATSAPP_TO", "").strip()
-
     if wa_token and wa_phone_id and wa_to:
         try:
             url = f"https://graph.facebook.com/v21.0/{wa_phone_id}/messages"
@@ -190,7 +207,11 @@ def get_prev_day_ohlc(client, exch, token):
 def get_quote_and_levels(client, cfg):
     ltp = open_p = day_high = day_low = prev_close = None
     try:
-        q = client.ltpData(cfg["exch"], cfg["name"] if cfg["exch"] == "BSE" else ("Nifty 50" if cfg["name"] == "Nifty" else cfg["name"]), str(cfg["token"]))
+        q = client.ltpData(
+            cfg["exch"],
+            cfg["name"] if cfg["exch"] == "BSE" else ("Nifty 50" if cfg["name"] == "Nifty" else cfg["name"]),
+            str(cfg["token"]),
+        )
         if isinstance(q, dict) and q.get("status") and q.get("data"):
             d = q["data"]
             ltp = safe_float(d.get("ltp"))
@@ -430,3 +451,4 @@ def run_cycle():
 
 if __name__ == "__main__":
     run_cycle()
+    
