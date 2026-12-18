@@ -34,6 +34,8 @@ jobs:
           ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
           ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           mkdir -p .streamlit
           cat << 'EOF' > .streamlit/secrets.toml
@@ -41,6 +43,8 @@ jobs:
           ANGEL_CLIENT_CODE = "${ANGEL_CLIENT_CODE}"
           ANGEL_MPIN = "${ANGEL_MPIN}"
           ANGEL_TOTP_SECRET = "${ANGEL_TOTP_SECRET}"
+          TELEGRAM_BOT_TOKEN = "${TELEGRAM_BOT_TOKEN}"
+          TELEGRAM_CHAT_ID = "${TELEGRAM_CHAT_ID}"
           EOF
           python paper_worker.py
 
