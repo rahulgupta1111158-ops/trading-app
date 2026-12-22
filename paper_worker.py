@@ -93,7 +93,7 @@ def save_trade_log(state_data):
 def send_alert_message(text_msg):
     sent = False
 
-    # 1. Telegram Bot API (सबसे आसान और तुरंत अलर्ट)
+    # 1. Telegram Bot API
     tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if tg_token and tg_chat_id:
@@ -129,7 +129,7 @@ def send_alert_message(text_msg):
         except Exception as e:
             print(f"Webhook error: {e}")
 
-    # 3. WhatsApp Cloud API (यदि कभी सेट हो)
+    # 3. WhatsApp Cloud API
     wa_token = os.environ.get("WHATSAPP_TOKEN", "").strip()
     wa_phone_id = os.environ.get("WHATSAPP_PHONE_ID", "").strip()
     wa_to = os.environ.get("WHATSAPP_TO", "").strip()
@@ -363,6 +363,12 @@ def run_cycle():
     oi_tracker = state.get("last_oi", {})
     alert_state = state.get("alert_state", {})
 
+    if not market_open:
+        state["updated_at"] = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+        save_trade_log(state)
+        print(f"Market closed at {state['updated_at']}. Skipping alerts and trades.")
+        return
+
     client = get_smart_client()
     scrip_df = load_scrip_master()
 
@@ -391,7 +397,7 @@ def run_cycle():
                 f"LTP: {ltp} | S1/S2: {q['s1']} / {q['s2']} | R1/R2: {q['r1']} / {q['r2']}"
             )
 
-        if market_open and ltp is not None and q["prev_close"] is not None:
+        if ltp is not None and q["prev_close"] is not None:
             pos = state.get("open_pos")
             if pos and pos.get("index") == cfg["name"]:
                 if pos["side"] == "BUY":
@@ -402,7 +408,33 @@ def run_cycle():
                         exit_reason = "TARGET 2 HIT" if ltp >= pos["t2"] else "SL / TSL HIT"
                         pnl_val = round((ltp - pos["entry"]) * pos["qty"], 2)
                         state["capital"] = round(float(state["capital"]) + pnl_val, 2)
-                        state["history"].append({**pos, "exit": ltp, "exit_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"), "reason": exit_reason, "pnl": pnl_val})
+                        state["history"].append({
+                            **pos,
+                            "exit": ltp,
+                            "exit_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+                            "reason": exit_reason,
+                            "pnl": pnl_val,
+                        })
+                        state["open_pos"] = None
+                        send_alert_message(
+                            f"❌ Trade Closed [{cfg['name']}] — {exit_reason}\n"
+                            f"Exit: {ltp} | P&L: ₹{pnl_val:+,.2f} | Capital: ₹{state['capital']:,.2f}"
+                        )
+                elif pos["side"] == "SELL":
+                    if ltp < pos["peak"]:
+                        pos["peak"] = ltp
+                        pos["tsl"] = min(pos["tsl"], round(pos["peak"] + pos["sl_pts"], 2))
+                    if ltp >= pos["tsl"] or ltp <= pos["t2"]:
+                        exit_reason = "TARGET 2 HIT" if ltp <= pos["t2"] else "SL / TSL HIT"
+                        pnl_val = round((pos["entry"] - ltp) * pos["qty"], 2)
+                        state["capital"] = round(float(state["capital"]) + pnl_val, 2)
+                        state["history"].append({
+                            **pos,
+                            "exit": ltp,
+                            "exit_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+                            "reason": exit_reason,
+                            "pnl": pnl_val,
+                        })
                         state["open_pos"] = None
                         send_alert_message(
                             f"❌ Trade Closed [{cfg['name']}] — {exit_reason}\n"
