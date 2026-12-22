@@ -523,23 +523,23 @@
   },
   "alert_state": {
     "Nifty": {
-      "writing": "Call Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Bank Nifty": {
-      "writing": "Call Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Sensex": {
-      "writing": "Call Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "FinNifty": {
-      "writing": "Call Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Midcap Nifty": {
-      "writing": "Call Writing",
+      "writing": "Flat / No Fresh Writing",
       "prox": "CLEAR"
     },
     "Bankex": {
@@ -547,5 +547,5 @@
       "prox": "CLEAR"
     }
   },
-  "updated_at": "2026-12-22 16:21:38 IST"
+  "updated_at": "2026-12-22 16:47:08 IST"
 }
