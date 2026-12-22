@@ -1,0 +1,18 @@
+{
+  "strategy_name": "Bank Nifty Morning Momentum Strategy",
+  "market_bias": "CONTEXT_BASED",
+  "candles": [
+    "5-Minute Timeframe Candlestick Chart"
+  ],
+  "context_required": "First 5-minute candle of Bank Nifty at market open (9:15 AM).",
+  "entry_rule": "Buy Call (CE) if the market breaks the high of the first 5-minute candle, or Buy Put (PE) if it breaks the low of the first 5-minute candle.",
+  "stop_loss_rule": "The opposite end (low for CE entry, high for PE entry) of the first 5-minute candle.",
+  "target_rule": "1:1.5 or 1:2 Risk-to-Reward ratio, or trailing stop loss based on momentum.",
+  "no_trade_condition": "Avoid trading inside the range of the first 5-minute candle (consolidation/sideways market) or during high-impact news events.",
+  "risk_constraints": {
+    "max_trades_per_day": 1,
+    "max_lots": 1
+  },
+  "notes": "यह रणनीति शुरुआती 5 मिनट की कैंडल के ब्रेकआउट पर आधारित है। कृपया अपनी जोखिम क्षमता (Risk Appetite) के अनुसार ही ट्रेड करें।",
+  "source_url": "https://youtu.be/ODlWXbMyM7E?si=SWdzjV_HA1YvGu_x"
+}
