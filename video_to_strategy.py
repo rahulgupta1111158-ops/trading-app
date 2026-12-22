@@ -7,7 +7,7 @@ from google import genai
 def extract_strategy_from_youtube(
     youtube_url: str,
     output_path: str = "active_strategy.json",
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
 ):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -53,6 +53,9 @@ def extract_strategy_from_youtube(
     except json.JSONDecodeError:
         parsed = {"raw_output": raw_text}
 
+    if not isinstance(parsed, dict):
+        parsed = {"raw_output": parsed}
+
     parsed.setdefault("source_url", youtube_url)
     parsed["risk_constraints"] = {
         "max_trades_per_day": 1,
@@ -73,3 +76,4 @@ if __name__ == "__main__":
     url = sys.argv[1]
     result = extract_strategy_from_youtube(url)
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    
