@@ -1,18 +1,19 @@
 {
-  "strategy_name": "Bank Nifty Morning Momentum Strategy",
+  "strategy_name": "Hammer Pullback Trend Continuation",
   "market_bias": "CONTEXT_BASED",
   "candles": [
-    "5-Minute Timeframe Candlestick Chart"
+    "Hammer",
+    "Shooting Star (context-dependent)"
   ],
-  "context_required": "First 5-minute candle of Bank Nifty at market open (9:15 AM).",
-  "entry_rule": "Buy Call (CE) if the market breaks the high of the first 5-minute candle, or Buy Put (PE) if it breaks the low of the first 5-minute candle.",
-  "stop_loss_rule": "The opposite end (low for CE entry, high for PE entry) of the first 5-minute candle.",
-  "target_rule": "1:1.5 or 1:2 Risk-to-Reward ratio, or trailing stop loss based on momentum.",
-  "no_trade_condition": "Avoid trading inside the range of the first 5-minute candle (consolidation/sideways market) or during high-impact news events.",
+  "context_required": "Trend के साथ pullback/correction (Bank Nifty ~120 pts, Nifty ~60 pts, Stock ~1% और लगभग 8 candles के साथ)।",
+  "entry_rule": "Pullback के बाद Hammer बने तो उसके high के ऊपर निकलने पर buy (trend की दिशा को प्राथमिकता)।",
+  "stop_loss_rule": "Hammer के low के नीचे (index/stock के हिसाब से थोड़ा बफ़र)।",
+  "target_rule": "वीडियो में 0.8 / 1.33 और trailing/profit booking की बात है; फिक्स 1:1.5 या 1:2 नियम नहीं।",
+  "no_trade_condition": "Sideways/range में, कम गिरावट (<120 pts Bank Nifty / <60 pts Nifty) में, या trend के ख़िलाफ़ बिना छोटे size के trade न करें।",
   "risk_constraints": {
     "max_trades_per_day": 1,
     "max_lots": 1
   },
-  "notes": "यह रणनीति शुरुआती 5 मिनट की कैंडल के ब्रेकआउट पर आधारित है। कृपया अपनी जोखिम क्षमता (Risk Appetite) के अनुसार ही ट्रेड करें।",
+  "notes": "यह सिर्फ़ study/paper-review के लिए है; live auto-trade में न जोड़ें।",
   "source_url": "https://youtu.be/ODlWXbMyM7E?si=SWdzjV_HA1YvGu_x"
 }
