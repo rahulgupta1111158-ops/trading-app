@@ -17,7 +17,8 @@ def extract_strategy_from_youtube(
 
     prompt = """
     इस YouTube ट्रेडिंग वीडियो को ध्यान से देखो और सुनो।
-    इसमें जो रणनीति बताई गई है, उसके नियम निकालो और केवल वैध JSON में दो:
+    अपनी तरफ़ से कोई रणनीति (जैसे 9:15 ORB या Morning Momentum) मत बनाओ।
+    केवल वही नियम निकालो जो वीडियो में साफ़ बोले गए हैं (अगर कोई नियम वीडियो में नहीं है तो उसे "" या [] रखो):
     {
       "strategy_name": "",
       "market_bias": "BULLISH | BEARISH | CONTEXT_BASED",
@@ -33,6 +34,7 @@ def extract_strategy_from_youtube(
       },
       "notes": ""
     }
+    साथ ही pullback/कलेक्शन के पॉइंट्स (जैसे Bank Nifty/Nifty/Stock) और कैंडल गिनती का ज़िक्र हो तो notes या context_required में लिखो।
     """
 
     response = client.models.generate_content(
@@ -76,4 +78,3 @@ if __name__ == "__main__":
     url = sys.argv[1]
     result = extract_strategy_from_youtube(url)
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    
