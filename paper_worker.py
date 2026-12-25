@@ -12,6 +12,7 @@ from SmartApi import SmartConnect
 IST = ZoneInfo("Asia/Kolkata")
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 TRADE_LOG_FILE = "paper_trades_log.json"
+ACTIVE_STRATEGY_FILE = "active_strategy.json"
 DEFAULT_STARTING_CAPITAL = 100000.0
 
 INDEX_CONFIG = [
@@ -44,6 +45,28 @@ def parse_expiry_date(exp_str):
         except ValueError:
             continue
     return None
+
+
+def load_active_strategy():
+    default_strategy = {
+        "strategy_name": "Default Momentum + PCR",
+        "market_bias": "CONTEXT_BASED",
+        "candles": [],
+        "entry_rule": "",
+        "stop_loss_rule": "",
+        "target_rule": "",
+        "risk_constraints": {"max_trades_per_day": 1, "max_lots": 1},
+    }
+    if not os.path.exists(ACTIVE_STRATEGY_FILE):
+        return default_strategy
+    try:
+        with open(ACTIVE_STRATEGY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "raw_output" not in data:
+            return {**default_strategy, **data}
+    except Exception as e:
+        print(f"Strategy load warning: {e}")
+    return default_strategy
 
 
 def load_trade_log():
@@ -106,8 +129,12 @@ def send_alert_message(text_msg):
             )
             if resp.status_code < 300:
                 sent = True
+            else:
+                print(f"Telegram API error ({resp.status_code}): {resp.text[:300]}")
         except Exception as e:
             print(f"Telegram error: {e}")
+    else:
+        print("Telegram skipped: TELEGRAM_BOT_TOKEN या TELEGRAM_CHAT_ID missing है।")
 
     # 2. Custom Webhook URL
     webhook_url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
@@ -126,6 +153,8 @@ def send_alert_message(text_msg):
             resp = requests.post(webhook_url, json=payload, headers=headers, timeout=12)
             if resp.status_code < 300:
                 sent = True
+            else:
+                print(f"Webhook error ({resp.status_code}): {resp.text[:300]}")
         except Exception as e:
             print(f"Webhook error: {e}")
 
@@ -149,6 +178,8 @@ def send_alert_message(text_msg):
             resp = requests.post(url, json=body, headers=headers, timeout=12)
             if resp.status_code < 300:
                 sent = True
+            else:
+                print(f"WhatsApp API error ({resp.status_code}): {resp.text[:300]}")
         except Exception as e:
             print(f"WhatsApp API error: {e}")
 
@@ -359,6 +390,12 @@ def run_cycle():
     now_ist = datetime.datetime.now(IST)
     market_open = (now_ist.weekday() < 5) and (datetime.time(9, 15) <= now_ist.time() <= datetime.time(15, 30))
 
+    strategy = load_active_strategy()
+    strategy_name = str(strategy.get("strategy_name") or "Default Momentum + PCR")
+    risk_cfg = strategy.get("risk_constraints") if isinstance(strategy.get("risk_constraints"), dict) else {}
+    max_trades_per_day = int(risk_cfg.get("max_trades_per_day") or 1)
+    default_qty = 50
+
     state = load_trade_log()
     oi_tracker = state.get("last_oi", {})
     alert_state = state.get("alert_state", {})
@@ -372,6 +409,12 @@ def run_cycle():
     client = get_smart_client()
     scrip_df = load_scrip_master()
 
+    today_str = now_ist.strftime("%Y-%m-%d")
+    today_trades = sum(
+        1 for item in state.get("history", [])
+        if isinstance(item, dict) and str(item.get("exit_time", "")).startswith(today_str)
+    ) + (1 if isinstance(state.get("open_pos"), dict) else 0)
+
     for cfg in INDEX_CONFIG:
         q = get_quote_and_levels(client, cfg)
         ltp = q["ltp"]
@@ -384,7 +427,7 @@ def run_cycle():
 
         if writing_val != "N/A" and prev_writing and writing_val != prev_writing:
             send_alert_message(
-                f"📊 Writing Change [{cfg['name']}]\n"
+                f"📊 Writing Change [{cfg['name']}] ({strategy_name})\n"
                 f"LTP: {ltp} ({q['chg_pct']}%)\n"
                 f"Writing: {prev_writing} ➔ {writing_val} | PCR: {pcr_val}\n"
                 f"S1/S2: {q['s1']} / {q['s2']} | R1/R2: {q['r1']} / {q['r2']}"
@@ -392,7 +435,7 @@ def run_cycle():
 
         if prox and prox != "CLEAR" and prox != prev_prox:
             send_alert_message(
-                f"🎯 Level Alert [{cfg['name']}]\n"
+                f"🎯 Level Alert [{cfg['name']}] ({strategy_name})\n"
                 f"Status: {prox}\n"
                 f"LTP: {ltp} | S1/S2: {q['s1']} / {q['s2']} | R1/R2: {q['r1']} / {q['r2']}"
             )
@@ -440,7 +483,7 @@ def run_cycle():
                             f"❌ Trade Closed [{cfg['name']}] — {exit_reason}\n"
                             f"Exit: {ltp} | P&L: ₹{pnl_val:+,.2f} | Capital: ₹{state['capital']:,.2f}"
                         )
-            elif state.get("open_pos") is None:
+            elif state.get("open_pos") is None and today_trades < max_trades_per_day:
                 pcr_num = float(pcr_val) if pcr_val != "N/A" else None
                 bull = (ltp > q["prev_close"]) and (q["open"] is None or ltp >= q["open"]) and (pcr_num is None or pcr_num >= 0.90)
                 bear = (ltp < q["prev_close"]) and (q["open"] is None or ltp <= q["open"]) and (pcr_num is None or pcr_num <= 1.15)
@@ -453,9 +496,10 @@ def run_cycle():
                     sl_p = round(ltp - sl_pts, 2) if bull else round(ltp + sl_pts, 2)
                     state["open_pos"] = {
                         "index": cfg["name"],
+                        "strategy": strategy_name,
                         "side": side,
                         "setup": setup_lbl,
-                        "reason": f"{setup_lbl} | PCR {pcr_val} | {writing_val}",
+                        "reason": f"{strategy_name} | {setup_lbl} | PCR {pcr_val} | {writing_val}",
                         "entry_time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
                         "entry": ltp,
                         "peak": ltp,
@@ -464,10 +508,12 @@ def run_cycle():
                         "tsl": sl_p,
                         "t1": t1,
                         "t2": t2,
-                        "qty": 50,
+                        "qty": default_qty,
                     }
+                    today_trades += 1
                     send_alert_message(
                         f"🚀 New Paper Trade [{cfg['name']}]\n"
+                        f"Strategy: {strategy_name}\n"
                         f"Setup: {setup_lbl} @ {ltp}\n"
                         f"SL: {sl_p} | T1: {t1} | T2: {t2}\n"
                         f"PCR: {pcr_val} | {writing_val}"
@@ -478,9 +524,8 @@ def run_cycle():
     state["last_oi"] = oi_tracker
     state["alert_state"] = alert_state
     save_trade_log(state)
-    print(f"Cycle finished at {state['updated_at']} | Capital: ₹{state['capital']:,.2f}")
+    print(f"Cycle finished at {state['updated_at']} | Strategy: {strategy_name} | Capital: ₹{state['capital']:,.2f}")
 
 
 if __name__ == "__main__":
     run_cycle()
-    
