@@ -1,8 +1,21 @@
 {
-  "raw_output": "क्षما करें, लेकिन मैं सीधे तौर पर YouTube लिंक (वीडियो फ़ाइलें या यूआरएल) को प्ले या देखकर उसके अंदर की ऑडियो/वीडियो सामग्री का विश्लेषण नहीं कर सकता हूँ। \n\nयदि आप उस वीडियो के **सबटाइटल/ट्रांसक्रिप्ट (Transcript)** को यहाँ कॉपी-पेस्ट कर देते हैं, या वीडियो में बताए गए नियमों को लिखकर मुझे देते हैं, तो मैं बिल्कुल आपके द्वारा दिए गए JSON फॉर्मेट में उन नियमों को सटीक रूप से व्यवस्थित कर दूँगा।",
-  "source_url": "https://youtu.be/ODlWXbMyM7E?si=SWdzjV_HA1YvGu_x",
+  "strategy_name": "Hammer Candle Strategy",
+  "market_bias": "CONTEXT_BASED",
+  "candles": [
+    "Hammer",
+    "Shooting Star",
+    "Dragonfly Doji",
+    "Gravestone Doji"
+  ],
+  "context_required": "Trade in the direction of the broader trend during market corrections/pullbacks, after a sufficient price and time correction (e.g., Bank Nifty: 120+ points and 8+ candles; Nifty: 60+ points and 8+ candles; Stocks: 1%+ correction and 8+ candles). Also works when the market opens with a gap down of 200-250 points after an uptrend or downtrend, and the first 5-minute candle forms a hammer.",
+  "entry_rule": "Buy when the price crosses above the high of the hammer candle after a pullback/correction in a bullish market, or after a gap down in a trending market.",
+  "stop_loss_rule": "Place stop loss 15-20 points below the low of the hammer candle for Bank Nifty, 7-10 points for Nifty, and slightly below the candle low for stocks.",
+  "target_rule": "First target around 0.88x of the move and second target around 1.33x of the move.",
+  "no_trade_condition": "Do not trade when the market is in a sideways range; wait for a breakout from the range before applying the candle pattern.",
   "risk_constraints": {
     "max_trades_per_day": 1,
     "max_lots": 1
-  }
+  },
+  "notes": "Color of the hammer candle does not matter (green or red both work). Position sizing should be smaller when trading against the major trend (1/10th of normal quantity).",
+  "source_url": "https://youtu.be/ODlWXbMyM7E?si=S3pKCKSJ-3eBAq9S"
 }
