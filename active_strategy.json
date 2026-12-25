@@ -1,19 +1,8 @@
 {
-  "strategy_name": "Hammer Pullback Trend Continuation",
-  "market_bias": "CONTEXT_BASED",
-  "candles": [
-    "Hammer",
-    "Shooting Star (context-dependent)"
-  ],
-  "context_required": "Trend के साथ pullback/correction (Bank Nifty ~120 pts, Nifty ~60 pts, Stock ~1% और लगभग 8 candles के साथ)।",
-  "entry_rule": "Pullback के बाद Hammer बने तो उसके high के ऊपर निकलने पर buy (trend की दिशा को प्राथमिकता)।",
-  "stop_loss_rule": "Hammer के low के नीचे (index/stock के हिसाब से थोड़ा बफ़र)।",
-  "target_rule": "वीडियो में 0.8 / 1.33 और trailing/profit booking की बात है; फिक्स 1:1.5 या 1:2 नियम नहीं।",
-  "no_trade_condition": "Sideways/range में, कम गिरावट (<120 pts Bank Nifty / <60 pts Nifty) में, या trend के ख़िलाफ़ बिना छोटे size के trade न करें।",
+  "raw_output": "क्ष마 करें, लेकिन मैं सीधे तौर पर दिए गए इंस्टाग्राम या सोशल मीडिया के लिंक (जैसे कि रील्स या वीडियो) को खोलकर देखने में असमर्थ हूँ। \n\nयदि आप उस वीडियो में बताए गए नियमों, रणनीतियों (Strategy), एंट्री/एग्जिट या स्टॉप लॉस के पॉइंट्स को यहाँ लिखकर (text format में) साझा कर देंगे, तो मैं बिना अपनी तरफ से कोई रणनीति जोड़े, केवल आपके द्वारा दी गई जानकारी के आधार पर इसे सटीक JSON फॉर्मेट में तुरंत तैयार कर दूँगा।",
+  "source_url": "https://www.instagram.com/reel/DgopQNpol5n/?knvt=MW1waTk1ZHNremJqdA==",
   "risk_constraints": {
     "max_trades_per_day": 1,
     "max_lots": 1
-  },
-  "notes": "यह सिर्फ़ study/paper-review के लिए है; live auto-trade में न जोड़ें।",
-  "source_url": "https://youtu.be/ODlWXbMyM7E?si=SWdzjV_HA1YvGu_x"
+  }
 }
