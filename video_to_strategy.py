@@ -8,7 +8,7 @@ from google.genai import types
 def extract_strategy_from_youtube(
     youtube_url: str,
     output_path: str = "active_strategy.json",
-    model_name: str = "gemini-2.5-flash-lite",
+    model_name: str = "gemini-3.5-flash-lite",
 ):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
