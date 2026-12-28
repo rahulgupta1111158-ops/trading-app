@@ -127,10 +127,20 @@ def send_alert_message(text_msg):
                 json={"chat_id": tg_chat_id, "text": text_msg},
                 timeout=12,
             )
-            if resp.status_code < 300:
+            ok_json = False
+            desc = ""
+            try:
+                body = resp.json()
+                ok_json = bool(body.get("ok"))
+                desc = str(body.get("description", ""))
+            except Exception:
+                desc = resp.text[:200]
+
+            if resp.status_code < 300 and ok_json:
                 sent = True
+                print(f"Telegram sent OK (status={resp.status_code})")
             else:
-                print(f"Telegram API error ({resp.status_code}): {resp.text[:300]}")
+                print(f"Telegram API error ({resp.status_code}, ok={ok_json}): {desc[:300]}")
         except Exception as e:
             print(f"Telegram error: {e}")
     else:
@@ -390,6 +400,9 @@ def run_cycle():
     now_ist = datetime.datetime.now(IST)
     market_open = (now_ist.weekday() < 5) and (datetime.time(9, 15) <= now_ist.time() <= datetime.time(15, 30))
 
+    if os.environ.get("TELEGRAM_TEST_PING", "").strip() == "1":
+        send_alert_message(f"🔔 Test Ping ({now_ist.strftime('%Y-%m-%d %H:%M:%S IST')})")
+
     strategy = load_active_strategy()
     strategy_name = str(strategy.get("strategy_name") or "Default Momentum + PCR")
     risk_cfg = strategy.get("risk_constraints") if isinstance(strategy.get("risk_constraints"), dict) else {}
@@ -484,7 +497,7 @@ def run_cycle():
                             f"Exit: {ltp} | P&L: ₹{pnl_val:+,.2f} | Capital: ₹{state['capital']:,.2f}"
                         )
             elif state.get("open_pos") is None and today_trades < max_trades_per_day:
-                pcr_num = float(pcr_val) if pcr_val != "N/A" else None
+                pcr_num = safe_float(pcr_val)
                 bull = (ltp > q["prev_close"]) and (q["open"] is None or ltp >= q["open"]) and (pcr_num is None or pcr_num >= 0.90)
                 bear = (ltp < q["prev_close"]) and (q["open"] is None or ltp <= q["open"]) and (pcr_num is None or pcr_num <= 1.15)
                 if bull or bear:
